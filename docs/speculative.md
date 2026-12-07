@@ -87,7 +87,7 @@ See:
 
 [DFlash2](https://inco.ai/blog/dflash2/) adds a local convolution to the DFlash layers and a _candidate selector_ on the block.
 
-DFlash2 drafts convert like DFlash drafts, with `--target-model-dir`:
+DFlash2 drafts convert like DFlash drafts, with `--target-model-dir`. For the RadixArk Qwen4-35B-A3B draft, keep the target's `config.json` at the root of that directory. The tokenizer files can be at the root or in `tokenizer-compat/`.
 
 ```bash
 python convert_hf_to_gguf.py <dflash2-draft-dir> \
