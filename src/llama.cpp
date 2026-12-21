@@ -1,3 +1,4 @@
+// Modified for the Oneiron SoloSpec P1-P5 integration. See licenses/oneiron/NOTICE.
 #include "llama.h"
 
 #include "llama-impl.h"
@@ -78,6 +79,7 @@ enum llama_load_mode llama_load_mode_from_str(const char * str) {
 struct llama_sampler_chain_params llama_sampler_chain_default_params() {
     struct llama_sampler_chain_params result = {
         /*.no_perf =*/ true,
+        /*.solospec=*/ false,
     };
 
     return result;

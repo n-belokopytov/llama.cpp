@@ -1,3 +1,4 @@
+// Modified for the Oneiron SoloSpec P1-P5 integration. See licenses/oneiron/NOTICE.
 #include "ops.h"
 
 #include "ggml-cpu.h"
@@ -1623,7 +1624,13 @@ static void ggml_compute_forward_argmax_f32(
         float * src = (float *) ((char *) src0->data + i1*nb01);
         int32_t * dst_ = (int32_t *) ((char *)  dst->data + i1*nb0);
         int v = 0;
-        ggml_vec_argmax_f32(ne00, &v, src);
+        if (dst->op_params[0]) {
+            for (int j = 1; j < ne00; ++j) {
+                if (src[j] > src[v]) { v = j; }
+            }
+        } else {
+            ggml_vec_argmax_f32(ne00, &v, src);
+        }
         dst_[0] = v;
     }
 }
@@ -8873,8 +8880,9 @@ void ggml_compute_forward_argsort(
 
 struct cmp_top_k {
     const float * data;
+    bool first_id;
     bool operator()(int32_t a, int32_t b) const {
-        return data[a] > data[b];
+        return data[a] > data[b] || (first_id && data[a] == data[b] && a < b);
     }
 };
 
@@ -8904,7 +8912,7 @@ static void ggml_compute_forward_top_k_f32(
             tmp[j] = j;
         }
 
-        std::partial_sort(tmp, tmp + top_k, tmp + ne00, cmp_top_k{src_data});
+        std::partial_sort(tmp, tmp + top_k, tmp + ne00, cmp_top_k{src_data, dst->op_params[0] != 0});
 
         int32_t * dst_data = (int32_t *)((char *) dst->data + i*nb1);
 

@@ -1,3 +1,4 @@
+// Modified for the Oneiron SoloSpec P1-P5 integration. See licenses/oneiron/NOTICE.
 #include "llama-graph.h"
 
 #include "llama-impl.h"
@@ -74,7 +75,7 @@ static bool can_reuse_attn_mask(
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams) {
-    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
+    const uint32_t n_kv_rows = !cparams.solospec_width && cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
     const uint32_t n_slices  = llama_kv_cache::get_n_kv_slices(ubatch);
     const auto     n_tokens  = ubatch.n_tokens;
 
@@ -109,9 +110,12 @@ static llm_attn_mask build_attn_inp_attn_mask(
         const llama_cparams & cparams) {
     llm_attn_mask attn_mask;
 
+    // Per-sequence FA row lists cannot express D attending seq 0 AND 1.
+    attn_mask.solospec_width = cparams.solospec_width;
+    attn_mask.solospec_draft_width = cparams.solospec_draft_width;
     attn_mask.n_kv = mctx->get_n_kv();
 
-    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
+    const uint32_t n_kv_rows = !cparams.solospec_width && cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
 
     if (n_kv_rows == 0) {
         attn_mask.rows = nullptr;
@@ -273,6 +277,14 @@ void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
 
         const bool has_embd = ubatch->is_mixed() || ubatch->token == nullptr;
         if (rope_section_order == LLAMA_ROPE_SECTION_ORDER_TYXZ || !has_embd) {
+            if (ubatch->solo.depth) {
+                std::vector<llama_pos> logical(n_tokens);
+                for (int i = 0; i < n_tokens; ++i) {
+                    logical[i] = ubatch->pos[0] + ubatch->solo.logical(i);
+                }
+                ggml_backend_tensor_set(pos, logical.data(), 0, logical.size()*sizeof(llama_pos));
+                return;
+            }
             ggml_backend_tensor_set(pos, ubatch->pos, 0, n_tokens*n_pos_per_embd*ggml_element_size(pos));
             return;
         }
@@ -1631,6 +1643,9 @@ void llm_graph_result::reset() {
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
+    t_solo_ids    = nullptr;
+    t_solo_sums   = nullptr;
+    verifier      = {};
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_embd_span   = nullptr;
@@ -1761,6 +1776,12 @@ void llm_graph_result::set_hdmd_input(const ggml_tensor * cur, const ggml_tensor
 
 void llm_graph_result::set_params(const llm_graph_params & params) {
     this->params = params;
+    // llama_context replaces its map on every toggle. A pointer comparison
+    // would both miss equal sets and alias addresses recycled by malloc.
+    if (params.loras) {
+        adapter_key = *params.loras;
+        this->params.loras = &adapter_key;
+    }
 }
 
 //
@@ -1919,9 +1940,30 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
     return s;
 }
 
+// The scheduler owns the [R,D,K/256] partials. The B GEMMs consume only
+// the second node, so no stream, graph replay or buffer reuse can skip reduce.
+static ggml_tensor * p5_lora_a(ggml_context * ctx, ggml_tensor * a, ggml_tensor * x, bool split, float scale) {
+    if (!split) {
+        auto * rank = ggml_mul_mat(ctx, a, x);
+        return scale == 2.0f ? ggml_scale_inplace(ctx, rank, scale) : rank;
+    }
+    const int64_t K = a->ne[0], R = a->ne[1], D = x->ne[1];
+    GGML_ASSERT(scale == 2.0f && (R == 192 || R == 64) && (K == 6656 || K == 4096));
+    GGML_ASSERT(a->type == GGML_TYPE_F16 && x->type == GGML_TYPE_F32 && ggml_is_contiguous(a));
+    GGML_ASSERT(x->ne[0] == K && D > 0 && D <= 12 && x->nb[0] == sizeof(float));
+    static char partial_id[] = "p5_partial";
+    static char reduce_id[] = "p5_reduce";
+    ggml_tensor * inputs[] = {a, x};
+    auto * p = ggml_custom_4d(ctx, GGML_TYPE_F32, R, D, K/256, 1, inputs, 2, nullptr, 1, partial_id);
+    ggml_set_name(p, "p5.partial");
+    auto * rank = ggml_custom_4d(ctx, GGML_TYPE_F32, R, D, 1, 1, &p, 1, nullptr, 1, reduce_id);
+    return ggml_set_name(rank, "p5.reduce");
+}
+
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
-          ggml_tensor * cur) const {
+          ggml_tensor * cur,
+          ggml_tensor * rank_slice) const {
     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     ggml_tensor * res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
@@ -1932,6 +1974,24 @@ ggml_tensor * llm_graph_context::build_lora_mm(
 
     prec_policy.apply(res, w);
 
+    if (auto * adapter = ubatch.solo.adapter) {
+        if (auto * lw = adapter->get_weight(w)) {
+            if (ubatch.solo.draft_only) {
+                auto * delta = ggml_mul_mat(ctx0, lw->b, ggml_mul_mat(ctx0, lw->a, cur));
+                return ggml_add(ctx0, res, ggml_scale(ctx0, delta, lw->get_scale(adapter->alpha, 1.0f)));
+            }
+            const int v = ubatch.solo.depth + 1;
+            const int d = ubatch.solo.rows() - v;
+            GGML_ASSERT(cur->ne[1] == v+d && ggml_is_matrix(cur) && ggml_is_matrix(res));
+            auto * tail = ggml_view_2d(ctx0, cur, cur->ne[0], d, cur->nb[1], v*cur->nb[1]);
+            auto * delta = ggml_mul_mat(ctx0, lw->b, ggml_mul_mat(ctx0, lw->a, tail));
+            auto * verify = ggml_view_2d(ctx0, res, res->ne[0], v, res->nb[1], 0);
+            auto * draft  = ggml_view_2d(ctx0, res, res->ne[0], d, res->nb[1], v*res->nb[1]);
+            draft = ggml_add(ctx0, draft, ggml_scale(ctx0, delta, lw->get_scale(adapter->alpha, 1.0f)));
+            return ggml_concat(ctx0, verify, draft, 1);
+        }
+    }
+
     for (const auto & lora : *loras) {
         llama_adapter_lora_weight * lw = lora.first->get_weight(w);
         if (lw == nullptr) {
@@ -1941,13 +2001,57 @@ ggml_tensor * llm_graph_context::build_lora_mm(
         const float adapter_scale = lora.second;
         const float scale = lw->get_scale(lora.first->alpha, adapter_scale);
 
-        ggml_tensor * ab_cur = ggml_mul_mat(
-                ctx0, lw->b,
-                ggml_mul_mat(ctx0, lw->a, cur)
-                );
+        // Muse selects output rows before its last gate/o_proj and FFN.
+        // Translate the original boundary through that stable selection.
+        int64_t first = cparams.lora_row_start;
+        if (first >= n_tokens) {
+            continue;
+        }
+        const int64_t rows = cur->ne[1];
+        if (first && rows != n_tokens) {
+            GGML_ASSERT(rows == n_outputs && ubatch.output);
+            first = std::count_if(ubatch.output, ubatch.output + first, [](int8_t x) { return x != 0; });
+        }
+        if (first >= rows) {
+            continue;
+        }
+        if (!first || !cparams.p5_fast_lora) {
+            // Also the original P5 control arm in a paired run.
+            ggml_tensor * input = cur;
+            if (first) {
+                GGML_ASSERT(ggml_is_matrix(cur));
+                input = ggml_view_2d(ctx0, cur, cur->ne[0], rows - first, cur->nb[1], first*cur->nb[1]);
+            }
+            auto * delta = ggml_mul_mat(ctx0, lw->b, ggml_mul_mat(ctx0, lw->a, input));
+            delta = ggml_scale(ctx0, delta, scale);
+            if (first) {
+                // Copy the prefix, don't add floating-point zeros to it.
+                auto * head = ggml_view_2d(ctx0, res, res->ne[0], first, res->nb[1], 0);
+                auto * tail = ggml_view_2d(ctx0, res, res->ne[0], rows - first, res->nb[1], first*res->nb[1]);
+                res = ggml_concat(ctx0, head, ggml_add(ctx0, tail, delta), 1);
+            } else {
+                res = ggml_add(ctx0, res, delta);
+            }
+            continue;
+        }
 
-        ab_cur = ggml_scale(ctx0, ab_cur, scale);
-        res = ggml_add(ctx0, res, ab_cur);
+        GGML_ASSERT(ggml_is_matrix(cur) && ggml_is_matrix(res) && res->ne[1] == rows);
+        GGML_ASSERT(ggml_is_contiguous(res) && res->type == GGML_TYPE_F32);
+        auto * rank = rank_slice;
+        if (!rank) {
+            auto * input = ggml_view_2d(ctx0, cur, cur->ne[0], rows - first, cur->nb[1], first*cur->nb[1]);
+            rank = p5_lora_a(ctx0, lw->a, input, cparams.p5_split_k, scale);
+        }
+        auto * delta = ggml_mul_mat(ctx0, lw->b, rank);
+        if (scale != 1.0f && scale != 2.0f) {
+            // Preserve the original order of operations for other adapters.
+            delta = ggml_scale_inplace(ctx0, delta, scale);
+        }
+        GGML_ASSERT(delta->ne[0] == res->ne[0] && delta->ne[1] == rows - first);
+        // The full-size ACC node is the ONLY result handed to downstream ops.
+        // src[0]=private base GEMM (or previous ACC), src[1]=delta. Its view
+        // pins base storage in gallocr; there is no unsequenced side write.
+        res = ggml_acc_inplace(ctx0, res, delta, res->nb[1], res->nb[2], res->nb[3], first*res->nb[1]);
     }
 
     return res;
@@ -2151,8 +2255,30 @@ llm_graph_qkv llm_graph_context::build_qkv(
             Vcur = ggml_cont(ctx0, Vcur);
         }
     } else {
-        // separate Q/K/V path
-        Qcur = build_lora_mm(layer.wq, cur);
+        // Only this separate Q/K/V path guarantees identical primal inputs.
+        ggml_tensor * slices[3] = {};
+        const int64_t first = cparams.lora_row_start;
+        if (cparams.p5_fast_lora && cparams.p5_stack_a && first > 0 && first < n_tokens && cur->ne[1] == n_tokens &&
+                ggml_is_matrix(cur) && loras->size() == 1 && layer.wq && layer.wk && layer.wv) {
+            const auto & entry = *loras->begin();
+            auto * q = entry.first->get_weight(layer.wq);
+            if (q && q->stacked_a) {
+                auto * k = entry.first->get_weight(layer.wk);
+                auto * v = entry.first->get_weight(layer.wv);
+                GGML_ASSERT(k && v && q->stack_index == 0 && k->stack_index == 1 && v->stack_index == 2 &&
+                            k->stacked_a == q->stacked_a && v->stacked_a == q->stacked_a);
+                const int64_t d = n_tokens - first;
+                const int64_t r = q->a->ne[1];
+                auto * tail = ggml_view_2d(ctx0, cur, cur->ne[0], d, cur->nb[1], first*cur->nb[1]);
+                auto * joint = p5_lora_a(ctx0, q->stacked_a, tail, cparams.p5_split_k,
+                                         q->get_scale(entry.first->alpha, entry.second));
+                if (!cparams.p5_split_k) ggml_set_name(joint, "p5.joint");
+                for (int i = 0; i < 3; ++i) {
+                    slices[i] = ggml_view_2d(ctx0, joint, r, d, joint->nb[1], i*r*joint->nb[0]);
+                }
+            }
+        }
+        Qcur = build_lora_mm(layer.wq, cur, slices[0]);
         if (reshape) {
             cb(Qcur, "Qcur", il);
         }
@@ -2166,7 +2292,7 @@ llm_graph_qkv llm_graph_context::build_qkv(
             Qcur = ggml_clamp(ctx0, Qcur, -hparams.f_clamp_kqv, hparams.f_clamp_kqv);
             cb(Qcur, "Qcur_clamped", il);
         }
-        Kcur = build_lora_mm(layer.wk, cur);
+        Kcur = build_lora_mm(layer.wk, cur, slices[1]);
         if (reshape) {
             cb(Kcur, "Kcur", il);
         }
@@ -2180,7 +2306,7 @@ llm_graph_qkv llm_graph_context::build_qkv(
             Kcur = ggml_clamp(ctx0, Kcur, -hparams.f_clamp_kqv, hparams.f_clamp_kqv);
             cb(Kcur, "Kcur_clamped", il);
         }
-        Vcur = build_lora_mm(layer.wv, cur);
+        Vcur = build_lora_mm(layer.wv, cur, slices[2]);
         if (reshape) {
             cb(Vcur, "Vcur", il);
         }
@@ -4767,6 +4893,23 @@ void llm_graph_context::build_logits() const {
     // the models declare t_logits without expanding it, so the LM head is computed only when it is expanded here
     if (res->t_logits != nullptr) {
         ggml_build_forward_expand(gf, res->t_logits);
+        if (ubatch.solo.selection_mask != LLAMA_TOKEN_NULL) {
+            const auto draft = llm_solo_select(ctx0, res->t_logits, ubatch.solo);
+            res->t_solo_ids  = draft.ids;
+            res->t_solo_sums = draft.sums;
+            ggml_set_output(res->t_solo_sums);
+            ggml_set_output(res->t_solo_ids);
+            ggml_build_forward_expand(gf, res->t_solo_ids);
+        }
+        if (ubatch.solo.verify_greedy) {
+            auto & verifier = res->verifier;
+            verifier = llm_solo_verify(ctx0, res->t_logits, ubatch.solo.depth + 1);
+            ggml_set_output(verifier.ids);
+            ggml_set_output(verifier.vals);
+            ggml_set_output(verifier.sums);
+            ggml_build_forward_expand(gf, verifier.vals);
+            ggml_build_forward_expand(gf, verifier.sums);
+        }
     }
 }
 
@@ -4846,10 +4989,17 @@ void llm_graph_context::build_sampling() const {
     // res->t_logits will contain logits for all tokens that want the logits calculated (logits=1 or output=1)
     GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
 
-    // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all
-    ggml_tensor * logits_t = ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
+    // Dedicated SoloSpec contexts have fixed output maps (checked in allow_reuse).
+    // Do not rebuild an inactive chain: its input handles belong to the parked graph.
+    const bool compact = std::all_of(samplers.begin(), samplers.end(), [](const auto & entry) {
+        return static_cast<const llama_sampler_chain *>(entry.second->ctx)->params.solospec;
+    });
+    ggml_tensor * logits_t = compact ? res->t_logits : ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
 
     for (const auto & entry : samplers) {
+        if (compact && !sampling_rows.count(entry.first)) {
+            continue;
+        }
         if (entry.second->iface->backend_reset) {
             entry.second->iface->backend_reset(entry.second);
         }
@@ -4864,6 +5014,9 @@ void llm_graph_context::build_sampling() const {
         const auto & rows = it != sampling_rows.end() ? it->second : no_rows;
 
         for (uint32_t i = 0; i < cparams.n_outputs_max_per_seq; ++i) {
+            if (compact && i >= rows.size()) {
+                break;
+            }
             const bool     active = i < rows.size();
             const uint32_t row    = active ? rows[i] : 0;
             const int      i_out  = active ? 1       : 0;
@@ -4880,6 +5033,22 @@ void llm_graph_context::build_sampling() const {
 
             assert(sampler->iface->backend_apply);
             sampler->iface->backend_apply(sampler, ctx0, gf, &data);
+
+            if (compact) {
+                // top_k outputs are unordered: take greedy on the original row, not on
+                // candidate offsets. Both ops use op_params[0] for first-id tie breaks.
+                if (data.candidates) {
+                    GGML_ASSERT(data.candidates->op == GGML_OP_TOP_K);
+                    data.candidates->op_params[0] = 1;
+                    data.sampled = ggml_argmax(ctx0, logits_seq);
+                } else {
+                    // Bias + greedy leaves a dense biased row in data.logits. It is an
+                    // intermediate, NOT a host output (copy_tensor_async_rows).
+                    data.logits = nullptr;
+                }
+                GGML_ASSERT(data.sampled && data.sampled->op == GGML_OP_ARGMAX);
+                data.sampled->op_params[0] = 1;
+            }
 
             if (data.sampled     != nullptr) { res->t_sampling_all.push_back(data.sampled);     }
             if (data.probs       != nullptr) { res->t_sampling_all.push_back(data.probs);       }
@@ -4963,4 +5132,161 @@ int32_t llama_relative_position_bucket(llama_pos x, llama_pos y, uint64_t n_buck
     relative_bucket += (relative_position < max_exact ? relative_position : relative_position_if_large);
 
     return relative_bucket;
+}
+
+// Separate GGML graphs for the isolated 52-layer A + scale + B + ACC clock.
+namespace {
+using p5_weights = std::array<llama_adapter_lora_weight *, 4>;
+
+ggml_backend_dev_t p5_device(const ggml_tensor * t) {
+    if (!t || !t->buffer) return nullptr;
+    return ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+}
+
+// Force both real device operators on exact dyadic data before timing. Check
+// all partial tiles as well as the final x2 result; no model data is read back.
+bool p5_device_control(ggml_backend_dev_t dev, int K, int R, int D) {
+    ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
+    ggml_context_ptr ctx(ggml_init({1024*1024, nullptr, true}));
+    if (!backend || !ctx) return false;
+    auto * a = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, K, R);
+    auto * x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, K, D);
+    auto * y = p5_lora_a(ctx.get(), a, x, true, 2.0f);
+    auto * p = y->src[0];
+    auto * gf = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(gf, y);
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+    if (!buf) return false;
+    std::vector<ggml_fp16_t> w(K*R);
+    std::vector<float> input(K*D), parts(R*D*(K/256)), result(R*D);
+    std::mt19937 rng(1512);
+    for (auto & v : w) v = ggml_fp32_to_fp16(float(int(rng()%17)-8)/2);
+    for (auto & v : input) v = float(int(rng()%7)-3)/4;
+    ggml_backend_tensor_set(a, w.data(), 0, ggml_nbytes(a));
+    ggml_backend_tensor_set(x, input.data(), 0, ggml_nbytes(x));
+    if (ggml_backend_graph_compute(backend.get(), gf) != GGML_STATUS_SUCCESS) return false;
+    ggml_backend_tensor_get(p, parts.data(), 0, ggml_nbytes(p));
+    ggml_backend_tensor_get(y, result.data(), 0, ggml_nbytes(y));
+    for (int d = 0; d < D; ++d) for (int r = 0; r < R; ++r) {
+        float sum = 0;
+        for (int z = 0; z < K/256; ++z) {
+            float value = 0;
+            for (int k = 256*z; k < 256*(z+1); ++k) {
+                value += ggml_fp16_to_fp32(w[r*K+k])*input[d*K+k];
+            }
+            if (value != parts[(z*D+d)*R+r]) return false;
+            sum += value;
+        }
+        if (2*sum != result[d*R+r]) return false;
+    }
+    return true;
+}
+
+struct p5_profile_arm {
+    ggml_backend_ptr backend;
+    ggml_context_ptr ctx;
+    ggml_gallocr_ptr alloc;
+    ggml_cgraph * gf = nullptr;
+    std::vector<ggml_tensor *> bases;
+
+    bool build(ggml_backend_dev_t dev, int D, int kind, const std::vector<p5_weights> & layers) {
+        // Keep pointers, graph keys, arenas and streams distinct across arms.
+        backend.reset(ggml_backend_dev_init(dev, nullptr));
+        constexpr size_t nodes = 4096;
+        const size_t bytes = nodes*ggml_tensor_overhead() + ggml_graph_overhead_custom(nodes, false);
+        ctx.reset(ggml_init({bytes, nullptr, true}));
+        if (!backend || !ctx) return false;
+        auto * c = ctx.get();
+        gf = ggml_new_graph_custom(c, nodes, false);
+        alloc.reset(ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend.get())));
+        if (!alloc) return false;
+        auto * qkv = ggml_new_tensor_2d(c, GGML_TYPE_F32, 6656, D);
+        auto * o   = ggml_new_tensor_2d(c, GGML_TYPE_F32, 4096, D);
+        ggml_set_input(qkv);
+        ggml_set_input(o);
+        // The prefix is not written by the suffix kernel. Use the matching
+        // chain shape (V8D7, V6D9, V12D11, V8D12) and actual rank strides.
+        const int V = D == 9 ? 6 : D == 11 ? 12 : 8;
+        const bool split = kind == 2;
+        for (const auto & weights : layers) {
+            auto * joint = kind ? p5_lora_a(c, weights[0]->stacked_a, qkv, split, 2.0f) : nullptr;
+            for (int i = 0; i < 4; ++i) {
+                auto * w = weights[i];
+                auto * rank = i < 3 && joint ? ggml_view_2d(c, joint, 64, D, joint->nb[1], i*64*joint->nb[0])
+                                             : p5_lora_a(c, w->a, i == 3 ? o : qkv, split, 2.0f);
+                auto * delta = ggml_mul_mat(c, w->b, rank);
+                auto * base = ggml_new_tensor_2d(c, GGML_TYPE_F32, w->b->ne[1], V+D);
+                ggml_set_output(base);
+                bases.push_back(base);
+                auto * acc = ggml_acc_inplace(c, base, delta, base->nb[1], base->nb[2], base->nb[3], V*base->nb[1]);
+                ggml_set_output(acc);
+                ggml_build_forward_expand(gf, acc);
+            }
+        }
+        if (!ggml_gallocr_alloc_graph(alloc.get(), gf)) return false;
+        std::mt19937 rng(1515);
+        std::uniform_real_distribution<float> dist(-0.05f, 0.05f);
+        for (auto * x : {qkv, o}) {
+            std::vector<float> input(ggml_nelements(x));
+            for (auto & v : input) v = dist(rng);
+            ggml_backend_tensor_set(x, input.data(), 0, ggml_nbytes(x));
+        }
+        for (auto * base : bases) ggml_backend_tensor_memset(base, 0, 0, ggml_nbytes(base));
+        ggml_backend_synchronize(backend.get());
+        return true;
+    }
+};
+} // namespace
+
+int llama_p5_profile(llama_model * model, llama_adapter_lora * adapter, int D, double * ms) {
+    try {
+        if (!model || !adapter || adapter->model != model || !ms || model->layers.size() != 52 ||
+                (D != 7 && D != 9 && D != 11 && D != 12)) return 1;
+        std::vector<p5_weights> layers;
+        ggml_backend_dev_t dev = nullptr;
+        for (const auto & layer : model->layers) {
+            if (layer.wqkv || !layer.wq || !layer.wk || !layer.wv || !layer.wo) return 1;
+            p5_weights weights = {adapter->get_weight(layer.wq), adapter->get_weight(layer.wk),
+                                  adapter->get_weight(layer.wv), adapter->get_weight(layer.wo)};
+            constexpr int outputs[] = {4096, 256, 256, 6656};
+            for (int i = 0; i < 4; ++i) {
+                auto * w = weights[i];
+                if (!w || !w->a || !w->b || !ggml_is_matrix(w->a) || !ggml_is_matrix(w->b) ||
+                        w->a->type != GGML_TYPE_F16 || w->b->type != GGML_TYPE_F16 ||
+                        w->a->ne[0] != (i == 3 ? 4096 : 6656) || w->a->ne[1] != 64 ||
+                        w->b->ne[0] != 64 || w->b->ne[1] != outputs[i] ||
+                        w->get_scale(adapter->alpha, 1.0f) != 2.0f) return 1;
+                if (!dev) dev = p5_device(w->a);
+                if (!dev || p5_device(w->a) != dev || p5_device(w->b) != dev) return 2;
+                if (i == 3) continue;
+                auto * joint = w->stacked_a;
+                if (!joint || joint != weights[0]->stacked_a || w->stack_index != i ||
+                        joint->ne[0] != 6656 || joint->ne[1] != 192 || joint->type != GGML_TYPE_F16 ||
+                        p5_device(joint) != dev) return 1;
+            }
+            layers.push_back(weights);
+        }
+        if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) return 2;
+        if (!p5_device_control(dev, 6656, 192, D) || !p5_device_control(dev, 4096, 64, D)) return 3;
+        std::array<p5_profile_arm, 3> arms;
+        for (int i = 0; i < 3; ++i) {
+            if (!arms[i].build(dev, D, i, layers)) return 4;
+            ms[i] = 0;
+        }
+        constexpr int warm = 20, reps = 200;
+        for (int round = 0; round < warm+reps; ++round) {
+            for (int slot = 0; slot < 3; ++slot) {
+                const int i = (round+slot)%3;
+                auto & arm = arms[i];
+                const int64_t start = ggml_time_us();
+                // Synchronous graph_compute includes reduce, all Bs and ACCs.
+                if (ggml_backend_graph_compute(arm.backend.get(), arm.gf) != GGML_STATUS_SUCCESS) return 5;
+                if (round >= warm) ms[i] += double(ggml_time_us()-start);
+            }
+        }
+        for (int i = 0; i < 3; ++i) ms[i] /= 1000.0*reps;
+        return 0;
+    } catch (...) {
+        return 6;
+    }
 }

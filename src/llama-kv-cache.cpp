@@ -1,3 +1,4 @@
+// Modified for the Oneiron SoloSpec P1-P5 integration. See licenses/oneiron/NOTICE.
 #include "llama-kv-cache.h"
 
 #include "llama-impl.h"
@@ -1711,6 +1712,8 @@ struct args_set_input_attn_mask {
 
     // every token of a sequence reuses the mask row of the first one (dspark draft blocks)
     bool block_uniform;
+    int32_t solospec_width;
+    int32_t solospec_draft_width;
 };
 
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
@@ -1784,7 +1787,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
             auto & idxs = seq_idxs[seq_id];
 
-            if (!alibi) {
+            if (!alibi && !ubatch->solo.depth) {
                 if (seq_srct.find(seq_id) != seq_srct.end()) {
                     const uint32_t srct = seq_srct[seq_id];
 
@@ -1826,6 +1829,12 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 // mask the token if not the same sequence
                 if (!cells.seq_has(j, seq_id)) {
                     goto skip;
+                }
+
+                if (ubatch->solo.depth) {
+                    const int key = cells.pos_get(j) - ubatch->pos[0];
+                    data[idst + c] = ubatch->solo.visible(i, key, swa ? n_swa : 0) ? mask_keep : mask_drop;
+                    continue;
                 }
 
                 p0 = cells.pos_get(j);
@@ -1912,6 +1921,45 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
 template<typename T>
 static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * data, bool causal_attn) {
+    // Both halves of ISWA pass here. The base is a logical position, NOT
+    // a cell address. Bypass causal shortcuts and same-sequence row reuse.
+    // Visibility is per lane, never a single k < base+V gate: with D > V the
+    // draft keys at offsets >= V are invisible to V/P' but visible to D.
+    if (args.solospec_width > 0) {
+        GGML_ASSERT(args.n_stream == 1 && !args.rows && !args.block_uniform);
+        GGML_ASSERT(args.solospec_width >= 2 && args.solospec_draft_width >= 2);
+        const auto & cells = args.v_cells.at(0);
+        const auto & batch = *args.ubatch;
+        const int64_t base = batch.pos[0];
+        const int64_t v_end = base + args.solospec_width;        // first seq-0 offset after V
+        const int64_t d_end = base + args.solospec_draft_width;  // last seq-1 offset (base+D)
+        const bool local = args.swa_type != LLAMA_SWA_TYPE_NONE;
+        const T keep = llama_cast<T>(0.0f);
+        const T mask = llama_cast<T>(-INFINITY);
+        for (uint32_t i = 0; i < batch.n_tokens; ++i) {
+            const int64_t q = batch.pos[i];
+            const auto lane = batch.seq_id[i][0];
+            for (int64_t j = 0; j < args.n_kv; ++j) {
+                T & value = data[i*args.n_kv + j];
+                value = mask;
+                if (cells.is_empty(j)) {
+                    continue;
+                }
+                const int64_t k = cells.pos_get(j);
+                if (local && q - k >= args.n_swa) {
+                    continue;
+                }
+                const bool main = cells.seq_has(j, 0);
+                const bool visible = lane == 0 ? (main && k <= q) :
+                                     // P' has q=base. Each side's q is its validated b+depth.
+                                     lane >= 2 ? ((main && k < q) || (cells.seq_has(j, lane) && k == q)) :
+                                                 ((main && k < v_end) ||
+                                                  (cells.seq_has(j, 1) && k > base && k <= d_end));
+                value = visible ? keep : mask;
+            }
+        }
+        return;
+    }
     if (causal_attn) {
         set_input_attn_mask_impl<T, true> (args, data);
     } else {
@@ -1978,6 +2026,8 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.n_tps            =*/ n_tps,
             /*.rows             =*/ rows,
             /*.block_uniform    =*/ attn_mask.block_uniform,
+            /*.solospec_width   =*/ attn_mask.solospec_width,
+            /*.solospec_draft_width =*/ attn_mask.solospec_draft_width,
         };
 
         if (dst->type == GGML_TYPE_F16) {

@@ -1,3 +1,4 @@
+// Modified for the Oneiron SoloSpec P1-P5 integration. See licenses/oneiron/NOTICE.
 #include "arg.h"
 
 #include "build-info.h"
@@ -922,6 +923,63 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
 
     if (params.sampling.ignore_eos && !common_grammar_value(params.sampling.grammar).empty()) {
         throw std::invalid_argument("error: --ignore-eos is not supported with --grammar or --json-schema\n");
+    }
+
+    if (std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                  COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC) != params.speculative.types.end()) {
+        // the draft pass replaces the whole adapter set for its block and detaches it afterwards,
+        // so a user --lora/--lora-scaled on the target would silently apply to the prefix only
+        if (!params.lora_adapters.empty()) {
+            throw std::invalid_argument("error: --spec-type draft-solospec does not support --lora/--lora-scaled; "
+                                        "use --spec-solospec-lora for the SoloSpec adapter\n");
+        }
+        if (params.speculative.solospec.lora.empty()) {
+            throw std::invalid_argument("error: --spec-type draft-solospec requires --spec-solospec-lora FNAME\n");
+        }
+        // shapes that can be decided before a model exists; the adapter MASK/vocab checks are in
+        // solospec_metadata() at serving init, once the base model and its vocabulary are known
+        if (params.speculative.draft.n_max < 1) {
+            throw std::invalid_argument("error: --spec-type draft-solospec needs --spec-draft-n-max >= 1 "
+                                        "(width = n_max + 1 >= 2)\n");
+        }
+        if (params.speculative.solospec.carry_k < 0 || params.speculative.solospec.carry_k > 64) {
+            throw std::invalid_argument("error: --spec-solospec-carry-k must be between 0 and 64\n");
+        }
+        if (params.speculative.solospec.mask_id < -1) {
+            throw std::invalid_argument("error: --spec-solospec mask id must be -1 (read from the adapter) or >= 0\n");
+        }
+        // the verify block of W = n_max+1 rows is rolled back on hybrid memory, which keeps the last
+        // n_rs_seq+1 = W rows in one ubatch and asserts n_ubatch > W (llama-batch.cpp:822)
+        const int32_t width  = params.speculative.draft.n_max + 1;
+        const int32_t ubatch = std::min(params.n_batch, params.n_ubatch > 0 ? params.n_ubatch : params.n_batch);
+        if (ubatch <= width) {
+            throw std::invalid_argument(string_format(
+                "error: --spec-type draft-solospec needs -ub and -b above the width %d (--spec-draft-n-max + 1)\n", width));
+        }
+        // the draft and the carry scan dense vocabulary-indexed logits; backend sampling leaves
+        // compact rows, so it stays refused unless LLAMA_SOLOSPEC_P4=1 selects the device-side
+        // sampler path. With P4 the run must be greedy (--temp 0), and the target sampler flag is
+        // disabled here, after parsing: solospec_init() attaches its own backend samplers with
+        // llama_set_sampler() instead of the host sampler chain using backend sampling.
+        const char * solospec_p4_env = std::getenv("LLAMA_SOLOSPEC_P4");
+        const bool   solospec_p4     = solospec_p4_env != nullptr &&
+            std::string(solospec_p4_env) == "1";
+        if (solospec_p4) {
+            if (params.sampling.temp != 0.0f) {
+                throw std::invalid_argument("error: --spec-type draft-solospec with LLAMA_SOLOSPEC_P4=1 requires "
+                                            "--temp 0 (device-side greedy/top-k sampling is exact only at temp 0)\n");
+            }
+            const auto & s = params.sampling;
+            if (!common_grammar_value(s.grammar).empty() || s.reasoning_budget_tokens >= 0 ||
+                !s.logit_bias.empty() || s.ignore_eos || s.penalty_repeat != 1 || s.penalty_freq != 0 ||
+                s.penalty_present != 0 || s.dry_multiplier != 0) {
+                throw std::invalid_argument("error: SoloSpec P4 requires unmodified greedy logits\n");
+            }
+            params.sampling.backend_sampling = false;
+        } else if (params.sampling.backend_sampling) {
+            throw std::invalid_argument("error: --spec-type draft-solospec does not support --backend-sampling "
+                                        "(set LLAMA_SOLOSPEC_P4=1 with --temp 0 for the device-side sampler path)\n");
+        }
     }
 
     const bool skip_model_download =
@@ -4302,6 +4360,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_CPU_MOE"));
 
     add_opt(common_arg(
+        {"--spec-solospec-mode"}, "one-pass|two-pass",
+        "Glimmer SoloSpec mode (default: one-pass). Depth is set by --spec-draft-n-max. Wider drafts may exceed training width.",
+        [](common_params & params, const std::string & mode) {
+            if (mode != "one-pass" && mode != "two-pass") {
+                throw std::invalid_argument("expected one-pass or two-pass");
+            }
+            params.speculative.solo_two_pass = mode == "two-pass";
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--spec-draft-n-max"}, "N",
         string_format("number of tokens to draft for speculative decoding (default: %d)", params.speculative.draft.n_max),
         [](common_params & params, int value) {
@@ -4429,7 +4497,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_N_GPU_LAYERS_DRAFT"));
     add_opt(common_arg(
         {"--spec-draft-model", "-md", "--model-draft"}, "FNAME",
-        "draft model for speculative decoding (default: unused)",
+        "draft model for speculative decoding, or draft-only LoRA for --spec-type solospec (default: unused)",
         [](common_params & params, const std::string & value) {
             params.speculative.draft.mparams.path = value;
             params.speculative.draft.mparams.hf_file = value; // will be used if --spec-draft-hf is set
@@ -4445,6 +4513,25 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.types.insert(params.speculative.types.end(), types.begin(), types.end());
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TYPE"));
+    add_opt(common_arg(
+        {"--spec-solospec-lora"}, "FNAME",
+        "SoloSpec LoRA adapter (GGUF) for --spec-type draft-solospec in llama-speculative-simple only "
+        "(single sequence, seq 1 is the draft fork; not the multi-slot server or CLI): the target model drafts its own block with it",
+        [](common_params & params, const std::string & value) {
+            params.speculative.solospec.lora = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE}).set_env("LLAMA_ARG_SPEC_SOLOSPEC_LORA"));
+    add_opt(common_arg(
+        {"--spec-solospec-carry-k"}, "N",
+        string_format("SoloSpec carry into the next block (llama-speculative-simple only): 0 MASK rows, 1 the top-1 token, >= 2 a soft top-k embedding row (default: %d)",
+            params.speculative.solospec.carry_k),
+        [](common_params & params, int value) {
+            if (value < 0 || value > 64) {
+                throw std::invalid_argument("--spec-solospec-carry-k must be between 0 and 64");
+            }
+            params.speculative.solospec.carry_k = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE}).set_env("LLAMA_ARG_SPEC_SOLOSPEC_CARRY_K"));
     add_opt(common_arg(
         {"--spec-ngram-mod-n-min"}, "N",
         string_format("minimum number of ngram tokens to use for ngram-based speculative decoding (default: %d)", params.speculative.ngram_mod.n_min),

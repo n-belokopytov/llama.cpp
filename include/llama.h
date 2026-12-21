@@ -1,3 +1,4 @@
+// Modified for the Oneiron SoloSpec P1-P5 integration. See licenses/oneiron/NOTICE.
 #ifndef LLAMA_H
 #define LLAMA_H
 
@@ -492,6 +493,8 @@ extern "C" {
 
     typedef struct llama_sampler_chain_params {
         bool no_perf; // whether to measure performance timings
+#define LLAMA_SOLOSPEC_SAMPLERS 1
+        bool solospec; // dedicated greedy chain; require full backend support and stable ties
     } llama_sampler_chain_params;
 
     // used in chat template
@@ -1123,6 +1126,18 @@ extern "C" {
                              enum llama_process_type   type,
                               struct llama_batch_ext * batch);
 
+    // Experimental single-sequence Glimmer verification. The first depth+1
+    // tokens are causal. The remaining 2*depth+1 tokens share draft attention.
+    // In draft-only mode all depth+1 rows receive the adapter and share attention.
+    // Requires explicit contiguous positions and all logits in one microbatch.
+    // The caller must discard provisional KV entries before the next decode.
+    LLAMA_API int32_t llama_decode_solospec(
+                  struct llama_context * ctx,
+                struct llama_batch_ext * batch,
+             struct llama_adapter_lora * adapter,
+                               int32_t   depth,
+                                  bool   draft_only);
+
     // Set the number of threads used for decoding
     // n_threads is the number of threads used for generation (single token)
     // n_threads_batch is the number of threads used for prompt and batch processing (multiple tokens)
@@ -1141,6 +1156,30 @@ extern "C" {
     // Set whether to use causal attention or not
     // If set to true, the model will only attend to the past tokens
     LLAMA_API void llama_set_causal_attn(struct llama_context * ctx, bool causal_attn);
+
+#define LLAMA_SOLOSPEC_ONEPASS 1
+#define LLAMA_SOLOSPEC_ONEPASS_VD 1
+#define LLAMA_SOLOSPEC_FAST_LORA 1
+#define LLAMA_SOLOSPEC_R2 1
+#define LLAMA_SOLOSPEC_ONEPASS_VSD 1
+    // S is an owned layout id: 0 = chain, 3 = [1,1,1], 4 = [1,1,1,2].
+    LLAMA_API void llama_set_solospec_onepass_vsd(struct llama_context * ctx, int32_t V, int32_t S,
+            int32_t D, bool drop_p_prime, bool suppress_d0);
+    LLAMA_API void llama_set_p5_kernels(struct llama_context * ctx, bool stack, bool split);
+    // Isolated, synchronized mean ms over 52 layers; fast / stack / stack+split.
+    LLAMA_API int llama_p5_profile(struct llama_model * model, struct llama_adapter_lora * adapter,
+            int D, double * ms);
+    // Per-context graph selector for paired P5 measurements. Default on.
+    LLAMA_API void llama_set_p5_fast_lora(struct llama_context * ctx, bool fast);
+    // Decoder-only controls. Defaults: all rows, ordinary attention. Reset both
+    // after the packed process() call; row_start is relative to one ubatch.
+    // Symmetric form: V=W verifier rows, D=W-1 draft rows. The _vd form sets
+    // V>=2 verifier rows and D>=2 draft rows independently (packed rows are
+    // V+D, plus one isolated P' row when drop_p_prime is false); LoRA then
+    // starts at packed row V + !drop_p_prime.
+    LLAMA_API void llama_set_lora_row_start(struct llama_context * ctx, int32_t row_start);
+    LLAMA_API void llama_set_solospec_onepass(struct llama_context * ctx, int32_t W, bool drop_p_prime);
+    LLAMA_API void llama_set_solospec_onepass_vd(struct llama_context * ctx, int32_t V, int32_t D, bool drop_p_prime);
 
     // Returns whether the context is currently using causal attention
     LLAMA_API bool llama_get_causal_attn(const struct llama_context * ctx);
@@ -1728,6 +1767,8 @@ extern "C" {
         int32_t n_p_eval;   // number of prompt tokens
         int32_t n_eval;     // number of generated tokens
         int32_t n_reused;   // number of times a ggml compute graph had been reused
+#define LLAMA_SOLOSPEC_GRAPH_STATS 1
+        int32_t n_rebuilt;  // process_ubatch cache misses (not CUDA captures)
         int32_t n_reallocs_same; // number of graph reallocations during inference with an unchanged graph size
         int32_t n_reallocs_diff; // number of graph reallocations during inference with a changed graph size
     };

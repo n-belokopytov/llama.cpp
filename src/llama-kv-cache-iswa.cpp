@@ -1,3 +1,4 @@
+// Modified for the Oneiron SoloSpec P1-P5 integration. See licenses/oneiron/NOTICE.
 #include "llama-kv-cache-iswa.h"
 
 #include "llama-impl.h"
@@ -193,6 +194,20 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
         }
 
         assert(sinfos_base.size() == sinfos_swa.size());
+
+        // Keep P' in batch order (positions, LoRA and sampling), but give
+        // its KV the final scratch cell in both caches. Otherwise a masked
+        // zero between V and D changes floating-point reduction order when
+        // dropping P'. This moves indices only; no KV or prefix copies.
+        if (balloc.solospec_p_prime) {
+            const uint32_t w = balloc.solospec_p_prime; // packed index of P' (= V)
+            for (auto * slots : {&sinfos_base, &sinfos_swa}) {
+                GGML_ASSERT(slots->size() == 1 && slots->front().n_stream() == 1);
+                auto & ids = slots->front().idxs.front();
+                GGML_ASSERT(ids.size() == w + balloc.solospec_draft_width + 1);
+                std::rotate(ids.begin() + w, ids.end() - 1, ids.end());
+            }
+        }
 
         return std::make_unique<llama_kv_cache_iswa_context>(
                 this, std::move(sinfos_base), std::move(sinfos_swa), std::move(ubatches));

@@ -1,3 +1,4 @@
+// Modified for the Oneiron SoloSpec P1-P5 integration. See licenses/oneiron/NOTICE.
 #include "llama-adapter.h"
 
 #include "llama-impl.h"
@@ -7,6 +8,7 @@
 #include <map>
 #include <cassert>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
@@ -242,6 +244,9 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
     }
 
     int n_tensors = gguf_get_n_tensors(ctx_gguf.get());
+    // Populate once. The per-context graph selector may bypass this cache.
+    const bool stack_a = model.arch == LLM_ARCH_MUSE_GLIMMER;
+    std::map<ggml_tensor *, ggml_context *> a_context;
 
     // contexts for each buffer type
     std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_map;
@@ -250,7 +255,7 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
         if (it == ctx_map.end()) {
             // add a new context
             ggml_init_params params = {
-                /*.mem_size   =*/ n_tensors*ggml_tensor_overhead(),
+                /*.mem_size   =*/ (n_tensors + (stack_a ? n_tensors/6 : 0))*ggml_tensor_overhead(),
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -385,6 +390,39 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
         ggml_set_name(tensor_a, w.a->name);
         ggml_set_name(tensor_b, w.b->name);
         adapter.ab_map[name] = llama_adapter_lora_weight(tensor_a, tensor_b);
+        if (stack_a) {
+            a_context.emplace(tensor_a, dev_ctx);
+        }
+    }
+
+    if (stack_a) {
+        int stacks = 0;
+        for (const auto & layer : model.layers) {
+            if (layer.wqkv || !layer.wq || !layer.wk || !layer.wv) {
+                continue;
+            }
+            auto * q = adapter.get_weight(layer.wq);
+            auto * k = adapter.get_weight(layer.wk);
+            auto * v = adapter.get_weight(layer.wv);
+            if (!q || !k || !v || q == k || k == v || q == v || q->stacked_a || k->stacked_a || v->stacked_a) {
+                continue;
+            }
+            auto * a = q->a;
+            auto * dev = a_context.at(a);
+            if (dev != a_context.at(k->a) || dev != a_context.at(v->a) || !ggml_is_matrix(a) ||
+                    a->type != GGML_TYPE_F16 || a->type != k->a->type || a->type != v->a->type ||
+                    !ggml_are_same_shape(a, k->a) || !ggml_are_same_shape(a, v->a)) {
+                continue;
+            }
+            auto * combined = ggml_new_tensor_2d(dev, a->type, a->ne[0], 3*a->ne[1]);
+            ggml_format_name(combined, "p5.stack.%d", stacks++);
+            int i = 0;
+            for (auto * weight : {q, k, v}) {
+                weight->stacked_a = combined;
+                weight->stack_index = i++;
+            }
+        }
+        LLAMA_LOG_INFO("%s: P5 shared A stacks: %d\n", __func__, stacks);
     }
 
     // allocate tensors / buffers and zero
@@ -421,6 +459,10 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
             auto orig = ab_map[it.first];
             auto dev  = it.second;
             set_tensor(orig.a, dev.a);
+            if (dev.stacked_a) {
+                const size_t bytes = read_buf.size();
+                ggml_backend_tensor_set(dev.stacked_a, read_buf.data(), dev.stack_index*bytes, bytes);
+            }
             set_tensor(orig.b, dev.b);
         }
     }

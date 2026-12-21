@@ -1,3 +1,4 @@
+// Modified for the Oneiron SoloSpec P1-P5 integration. See licenses/oneiron/NOTICE.
 #pragma once
 
 #include "llama.h"
@@ -37,6 +38,15 @@ struct llama_cparams {
     bool embeddings_nextn;        // also extract the hidden state before the final output norm
     bool embeddings_nextn_masked; // extract for only rows where batch.logits != 0
     bool causal_attn;
+    bool p5_fast_lora = true;
+    bool p5_stack_a = false;
+    bool p5_split_k = false;
+    int32_t solospec_sides = 0;
+    bool solospec_suppress_d0 = false;
+    int32_t lora_row_start = 0;
+    int32_t solospec_width = 0;       // V: verifier rows in a packed SoloSpec block
+    int32_t solospec_draft_width = 0; // D: draft rows in a packed SoloSpec block
+    bool solospec_drop_p_prime = false;
     bool offload_kqv;
     bool flash_attn;
     bool auto_fa;

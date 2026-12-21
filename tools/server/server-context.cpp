@@ -61,6 +61,11 @@ static common_speculative_output_limits server_output_limits(const common_params
         return { params.n_batch, 1 };
     }
 
+    if (params.speculative.use_solo()) {
+        const int rows = params.speculative.solo_rows();
+        return {rows, rows};
+    }
+
     auto result = common_speculative_get_output_limits(
             params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
 
@@ -1310,6 +1315,13 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
+        if (params_base.speculative.use_solo()) {
+            const int rows = params_base.speculative.solo_rows();
+            if (!rows || rows > params_base.n_batch || rows > params_base.n_ubatch) {
+                SRV_ERR("invalid SoloSpec depth or insufficient batch capacity (required rows: %d)\n", rows);
+                return false;
+            }
+        }
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
@@ -1600,13 +1612,21 @@ private:
             slots.emplace_back();
         }
 
+        if (params_base.speculative.use_solo()) {
+            if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART || !params_base.lora_adapters.empty()) {
+                SRV_ERR("%s", "SoloSpec requires partial KV removal and no target adapters\n");
+                return false;
+            }
+            params_base.speculative.draft.ctx_tgt = ctx_tgt;
+        }
+
         // try speculative decoding
         if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
             try {
                 spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
             } catch (const std::exception & e) {
                 SRV_ERR("failed to initialize speculative decoding context: %s\n", e.what());
-                if (params_base.speculative.has_synth()) {
+                if (params_base.speculative.has_synth() || params_base.speculative.use_solo()) {
                     return false;
                 }
             }
@@ -2296,7 +2316,7 @@ private:
 
             const bool need_pre_sample_logits = task.params.sampling.n_probs > 0 && !task.params.post_sampling_probs;
 
-            bool use_backend_sampling = task.params.sampling.backend_sampling;
+            bool use_backend_sampling = task.params.sampling.backend_sampling && !params_base.speculative.use_solo();
 
             // TODO: getting pre sampling logits is not yet supported with backend sampling
             use_backend_sampling &= !need_pre_sample_logits;
@@ -3896,13 +3916,14 @@ private:
         int32_t off_next = 0;
         int32_t n_batch = llama_n_batch(ctx_tgt);
         for (int32_t off = 0; off < batch.size(); off = off_next) {
+            llama_tokens greedy_ids;
             const int32_t n_tokens = std::min(n_batch, batch.size() - off);
             try {
                 scoped_timer t(t_decode, n_decode);
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
 
                 batch.render(off, n_tokens);
-                bool ok = decode(n_batch, off);
+                bool ok = decode(n_batch, off, greedy_ids);
 #ifdef DEBUG_TIMINGS
                 llama_synchronize(ctx_tgt);
 #endif
@@ -3925,7 +3946,7 @@ private:
 
             try {
                 scoped_timer t(t_post_decode, n_post_decode);
-                post_decode(n_tokens, off);
+                post_decode(n_tokens, off, greedy_ids);
             } catch (const std::exception & e) {
                 SRV_ERR("post_decode() failed: %s\n", e.what());
                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
@@ -4925,7 +4946,7 @@ private:
 
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
-    bool decode(int32_t & n_batch, int32_t off) {
+    bool decode(int32_t & n_batch, int32_t off, llama_tokens & greedy_ids) {
         SRV_DBG("n_batch (effective) = %d, off = %d\n", n_batch, off);
 
         metrics_pre_decode();
@@ -4959,8 +4980,12 @@ private:
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
+        const bool verify_greedy = params_base.speculative.use_solo() && slots.size() == 1 &&
+            !slots.front().spec_draft.empty() && !slots.front().spec_is_replay &&
+            slots.front().task && slots.front().task->type != SERVER_TASK_TYPE_TTS &&
+            common_sampler_can_verify_greedy(slots.front().smpl.get(), llama_model_get_vocab(model_tgt));
         queue_tasks.yield_to_queue([&]() {
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            ret = common_speculative_decode(spec.get(), ctx_tgt, batch.view, verify_greedy ? &greedy_ids : nullptr);
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
@@ -5064,7 +5089,7 @@ private:
         return true;
     }
 
-    void post_decode(int32_t n_batch_tokens, int32_t off) {
+    void post_decode(int32_t n_batch_tokens, int32_t off, const llama_tokens & greedy_ids) {
         // for checking if a given batch index is inside the current sub-batch
         auto is_inside_view = [&](int32_t idx) {
             return idx >= off && idx < off + n_batch_tokens;
@@ -5221,7 +5246,7 @@ private:
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
                 } else {
-                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, greedy_ids);
                 }
 
                 GGML_ASSERT(accepted.size() >= 1);

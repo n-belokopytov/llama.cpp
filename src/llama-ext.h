@@ -233,3 +233,11 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
+
+// On success, either verifier IDs or the original full logits (empty ids) are available.
+LLAMA_API int32_t llama_decode_solospec_greedy(
+        llama_context * ctx, llama_batch_ext * batch, llama_adapter_lora * adapter,
+        int32_t depth, std::vector<llama_token> & ids);
+LLAMA_API int32_t llama_decode_solospec_ids(
+        llama_context * ctx, llama_batch_ext * batch, llama_adapter_lora * adapter,
+        int32_t depth, llama_token mask, std::vector<llama_token> & ids, std::vector<float> & sums, std::vector<llama_token> * verified);

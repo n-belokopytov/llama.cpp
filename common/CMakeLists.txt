@@ -1,3 +1,4 @@
+# Modified for the Oneiron SoloSpec P1-P5 integration. See licenses/oneiron/NOTICE.
 find_package(Threads REQUIRED)
 
 llama_add_compile_flags()
@@ -111,6 +112,9 @@ add_library(${TARGET}
     sampling.h
     speculative.cpp
     speculative.h
+    solospec_spec.cpp
+    solospec_spec.h
+    solospec_api_contract.h
     subproc.cpp
     subproc.h
     trie.cpp

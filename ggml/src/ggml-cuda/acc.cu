@@ -1,5 +1,15 @@
+// Modified for the Oneiron SoloSpec P1-P5 integration. See licenses/oneiron/NOTICE.
 #include "common-context.cuh"
 #include "acc.cuh"
+
+// Compact in-place F32 suffix. Generic acc_f32 also stores unmodified x[i]
+// before offset. Avoid those writes and the strided per-element index math.
+static __global__ void acc_tail_f32(float * dst, const float * y, const int64_t n) {
+    const int64_t i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x;
+    if (i < n) {
+        dst[i] += y[i];
+    }
+}
 
 static __global__ void acc_f32(const float * x, const float * y, float * dst, const int64_t ne,
         const int64_t ne10, const int64_t ne11, const int64_t ne12, const int64_t ne13,
@@ -57,6 +67,16 @@ void ggml_cuda_op_acc(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t s2     = dst->op_params[1] / sizeof(float);
     const int64_t s3     = dst->op_params[2] / sizeof(float);
     const int64_t offset = dst->op_params[3] / sizeof(float);
+
+    const int64_t n = ggml_nelements(src1);
+    if (dst->op_params[4] && src0_d == dst_d && ggml_is_contiguous(dst) &&
+            ggml_is_matrix(dst) && ggml_is_matrix(src1) && src1->ne[0] == dst->ne[0] &&
+            s1 == dst->ne[0] && s2 == ggml_nelements(dst) && s3 == s2 &&
+            offset > 0 && offset + n == s2 && n > 0) {
+        const int blocks = (n + CUDA_ACC_BLOCK_SIZE - 1) / CUDA_ACC_BLOCK_SIZE;
+        acc_tail_f32<<<blocks, CUDA_ACC_BLOCK_SIZE, 0, stream>>>(dst_d + offset, src1_d, n);
+        return;
+    }
 
     acc_f32_cuda(src0_d, src1_d, dst_d, ggml_nelements(dst), src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3], s1, s2, s3, offset, stream);
 }

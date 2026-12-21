@@ -1,4 +1,6 @@
+// Modified for the Oneiron SoloSpec P1-P5 integration. See licenses/oneiron/NOTICE.
 #include "common-context.cuh"
+#include "common-reduce.cuh"
 #include "common-launch.cuh"
 #include "internal-ops.cuh"
 #include "top-k-mask.cuh"
@@ -1085,6 +1087,107 @@ static bool ggml_cuda_internal_top_k_rows_supported(const ggml_tensor * op) {
         (op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
 }
 
+// P5 SM89: a CTA computes 32 ranks x D for one 256-wide tile. Each warp
+// accumulates four ranks. Keep x in FP32; A is never cast to TF32 or modified.
+template<int D>
+static __global__ void p5_split_partial(const half * __restrict__ a, const float * __restrict__ x,
+        float * __restrict__ out, int K, int R, int stride) {
+    __shared__ float tile[D][256];
+    const int t = threadIdx.x, lane = t & 31;
+    const int start = 256*blockIdx.y;
+    const int row = 32*blockIdx.x + 4*(t >> 5);
+#pragma unroll
+    for (int d = 0; d < D; ++d) {
+        tile[d][t] = x[d*stride + start + t];
+    }
+    __syncthreads();
+    float accum[4][D] = {};
+#pragma unroll
+    for (int i = 0; i < 256; i += 32) {
+        float w[4];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            w[r] = __half2float(a[(row+r)*K + start + i + lane]);
+        }
+#pragma unroll
+        for (int d = 0; d < D; ++d) {
+            const float value = tile[d][i+lane];
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                accum[r][d] = fmaf(w[r], value, accum[r][d]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+#pragma unroll
+        for (int d = 0; d < D; ++d) {
+            float value = accum[r][d];
+#pragma unroll
+            for (int s = 16; s; s >>= 1) {
+                value = __fadd_rn(value, ggml_cuda_shfl_xor(value, s));
+            }
+            if (!lane) {
+                out[(blockIdx.y*D + d)*R + row+r] = value;
+            }
+        }
+    }
+}
+
+static __global__ void p5_split_reduce(const float * __restrict__ partial, float * __restrict__ dst,
+                                        int n, int chunks) {
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n) {
+        float sum = 0.0f;
+        for (int z = 0; z < chunks; ++z) {
+            sum = __fadd_rn(sum, partial[z*n+i]);
+        }
+        dst[i] = 2.0f*sum;
+    }
+}
+
+static bool p5_partial_supported(const ggml_tensor * op) {
+    const auto * a = op->src[0];
+    const auto * x = op->src[1];
+    return a && x && ggml_is_matrix(a) && ggml_is_contiguous(a) && a->type == GGML_TYPE_F16 &&
+        ggml_is_matrix(x) && x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) &&
+        x->ne[0] == a->ne[0] && (a->ne[0] == 6656 || a->ne[0] == 4096) &&
+        (a->ne[1] == 64 || a->ne[1] == 192) && x->ne[1] >= 1 && x->ne[1] <= 12 &&
+        op->ne[0] == a->ne[1] && op->ne[1] == x->ne[1] && op->ne[2] == a->ne[0]/256 &&
+        op->ne[3] == 1 && ggml_is_contiguous(op) && op->type == GGML_TYPE_F32;
+}
+
+static void p5_partial_forward(ggml_backend_cuda_context & ctx, ggml_tensor * op) {
+    GGML_ASSERT(p5_partial_supported(op));
+    const auto * a = op->src[0];
+    const auto * x = op->src[1];
+    const int K = a->ne[0], R = a->ne[1];
+    const dim3 grid(R/32, K/256);
+#define P5_LAUNCH(D) case D: p5_split_partial<D><<<grid, 256, 0, ctx.stream()>>>( \
+        (const half *) a->data, (const float *) x->data, (float *) op->data, K, R, x->nb[1]/sizeof(float)); break
+    switch (x->ne[1]) {
+        P5_LAUNCH(1); P5_LAUNCH(2); P5_LAUNCH(3); P5_LAUNCH(4);
+        P5_LAUNCH(5); P5_LAUNCH(6); P5_LAUNCH(7); P5_LAUNCH(8);
+        P5_LAUNCH(9); P5_LAUNCH(10); P5_LAUNCH(11); P5_LAUNCH(12);
+        default: GGML_ABORT("unsupported draft width");
+    }
+#undef P5_LAUNCH
+}
+
+static bool p5_reduce_supported(const ggml_tensor * op) {
+    const auto * p = op->src[0];
+    return p && p->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(p) && ggml_is_contiguous(op) && ggml_is_matrix(op) &&
+        p->ne[0] == op->ne[0] && p->ne[1] == op->ne[1] && (p->ne[2] == 16 || p->ne[2] == 26);
+}
+
+static void p5_reduce_forward(ggml_backend_cuda_context & ctx, ggml_tensor * op) {
+    GGML_ASSERT(p5_reduce_supported(op));
+    const int n = ggml_nelements(op);
+    p5_split_reduce<<<(n+127)/128, 128, 0, ctx.stream()>>>(
+        (const float *) op->src[0]->data, (float *) op->data, n, op->src[0]->ne[2]);
+}
+
 struct ggml_cuda_internal_op {
     const char * id;
     bool (*supported)(const ggml_tensor * op);
@@ -1092,6 +1195,8 @@ struct ggml_cuda_internal_op {
 };
 
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
+    { "p5_partial", p5_partial_supported, p5_partial_forward },
+    { "p5_reduce",  p5_reduce_supported,  p5_reduce_forward  },
     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS

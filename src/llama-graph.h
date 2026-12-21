@@ -1,3 +1,4 @@
+// Modified for the Oneiron SoloSpec P1-P5 integration. See licenses/oneiron/NOTICE.
 #pragma once
 
 #include "llama-arch.h"
@@ -5,6 +6,7 @@
 #include "llama-hparams.h"
 #include "llama-adapter.h"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <vector>
@@ -398,6 +400,8 @@ struct llm_attn_mask {
 
     // fill every token of a sequence with the mask row of its first token (dspark draft blocks)
     bool block_uniform = false;
+    int32_t solospec_width = 0;
+    int32_t solospec_draft_width = 0;
 };
 
 class llm_graph_input_attn_no_cache : public llm_graph_input_i {
@@ -938,6 +942,11 @@ struct llm_graph_params {
     bool allow_reuse(const llm_graph_params & other) const {
         // first check the ubatch
         bool can_reuse_ubatch =
+            ubatch.solo.selection_mask == other.ubatch.solo.selection_mask &&
+            ubatch.solo.verify_greedy == other.ubatch.solo.verify_greedy &&
+            ubatch.solo.draft_only == other.ubatch.solo.draft_only &&
+            ubatch.solo.depth   == other.ubatch.solo.depth &&
+            ubatch.solo.adapter == other.ubatch.solo.adapter &&
             ubatch.equal_seqs() == other.ubatch.equal_seqs() &&
             ubatch.n_tokens     == other.ubatch.n_tokens &&
             ubatch.n_seq_tokens == other.ubatch.n_seq_tokens &&
@@ -978,7 +987,7 @@ struct llm_graph_params {
             return false;
         }
 
-        if (samplers.size() > 0) {
+        if (samplers.size() > 0 || cparams.lora_row_start > 0) {
             if (!ubatch.data || !other.ubatch.data) {
                 return false;
             }
@@ -1002,6 +1011,15 @@ struct llm_graph_params {
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
+            cparams.p5_fast_lora            == other.cparams.p5_fast_lora            &&
+            cparams.p5_stack_a              == other.cparams.p5_stack_a              &&
+            cparams.p5_split_k              == other.cparams.p5_split_k              &&
+            cparams.solospec_sides          == other.cparams.solospec_sides          &&
+            cparams.solospec_suppress_d0    == other.cparams.solospec_suppress_d0    &&
+            cparams.lora_row_start          == other.cparams.lora_row_start          &&
+            cparams.solospec_width          == other.cparams.solospec_width          &&
+            cparams.solospec_draft_width    == other.cparams.solospec_draft_width    &&
+            cparams.solospec_drop_p_prime   == other.cparams.solospec_drop_p_prime   &&
             layer_inp_dev == other.layer_inp_dev &&
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&
@@ -1009,7 +1027,8 @@ struct llm_graph_params {
             model == other.model &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
-            loras == other.loras &&
+            sched == other.sched &&
+            loras && other.loras && *loras == *other.loras &&
             cross == other.cross;
     }
 };
@@ -1019,6 +1038,43 @@ struct llm_graph_fused_node {
     ggml_tensor * tensor;
     int il;
 };
+
+struct llm_solo_selection {
+    ggml_tensor * ids;
+    ggml_tensor * sums;
+};
+
+inline llm_solo_selection llm_solo_select(ggml_context * ctx, ggml_tensor * logits, const llama_solo_layout & solo) {
+    // Skip the verifier and D[0]. The accepted prefix selects a window of D[1..2*depth].
+    const int d = solo.depth;
+    auto * draft = ggml_view_2d(ctx, logits, logits->ne[0], 2*d, logits->nb[1], (d+2)*logits->nb[1]);
+    // Check finiteness before masking. Only the draft rows use backend tie breaking.
+    auto * sums = ggml_sum_rows(ctx, draft);
+    auto * neg = ggml_fill(ctx, sums, -INFINITY);
+    auto * filtered = ggml_set_2d(ctx, draft, neg, draft->nb[1], solo.selection_mask*sizeof(float));
+    return {ggml_argmax(ctx, filtered), sums};
+}
+
+struct llm_solo_verifier {
+    ggml_tensor * ids;
+    ggml_tensor * vals;
+    ggml_tensor * sums;
+
+    static llama_token winner(const llama_token * ids, const float * vals, float sum) {
+        if (!std::isfinite(sum) || vals[0] == vals[1]) {
+            return LLAMA_TOKEN_NULL;
+        }
+        return ids[vals[1] > vals[0]];
+    }
+};
+
+inline llm_solo_verifier llm_solo_verify(ggml_context * ctx, ggml_tensor * logits, int n) {
+    // Keep the runner-up to detect ties. Backend top-k need not be stable or sorted.
+    auto * v = ggml_view_2d(ctx, logits, logits->ne[0], n, logits->nb[1], 0);
+    auto * ids = ggml_top_k(ctx, v, 2);
+    auto * vals = ggml_get_rows(ctx, ggml_reshape_3d(ctx, v, 1, logits->ne[0], n), ids);
+    return { ids, vals, ggml_sum_rows(ctx, v) };
+}
 
 class llm_graph_result {
 public:
@@ -1065,11 +1121,15 @@ public:
     const std::vector<llm_graph_fused_node> & get_fused_nodes() const { return fused_nodes; }
 
     void set_params(const llm_graph_params & params);
+    bool has_adapters(const llama_adapter_loras & key) const { return adapter_key == key; }
 
     // important graph nodes
     ggml_tensor * t_inp_tokens  = nullptr;
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
     ggml_tensor * t_logits      = nullptr;
+    ggml_tensor * t_solo_ids    = nullptr;
+    ggml_tensor * t_solo_sums   = nullptr;
+    llm_solo_verifier verifier = {};
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
@@ -1106,6 +1166,7 @@ private:
     // keep a copy of the previous graph parameters
     // we will use this to determine whether the graph can be reused by comparing them with the new parameters
     // note: these are updated after constructing the new graph
+    llama_adapter_loras adapter_key;
     llm_graph_params params;
 
     // env: LLAMA_GRAPH_RESULT_DEBUG
@@ -1233,7 +1294,8 @@ struct llm_graph_context {
     // do mat_mul, while optionally apply lora and the weight scale
     ggml_tensor * build_lora_mm(
               ggml_tensor * w,
-              ggml_tensor * cur) const;
+              ggml_tensor * cur,
+              ggml_tensor * rank_slice = nullptr) const;
 
     // do mat_mul_id, while optionally apply lora and the weight scale
     // if slots is set, the experts are selected by slots instead of ids, from the MoE cache of layer il if cached (see llama_moe_cache::build_lookup)

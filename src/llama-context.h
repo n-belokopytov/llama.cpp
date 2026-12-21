@@ -1,3 +1,4 @@
+// Modified for the Oneiron SoloSpec P1-P5 integration. See licenses/oneiron/NOTICE.
 #pragma once
 
 #include "llama.h"
@@ -142,6 +143,25 @@ struct llama_context {
     bool supports_state_row() const;
     void set_nextn_layer_offset(int32_t offset);
     void set_causal_attn(bool value);
+    void set_p5_fast_lora(bool fast) { cparams.p5_fast_lora = fast; }
+    void set_lora_row_start(int32_t start) { cparams.lora_row_start = std::max(0, start); }
+    void set_p5_kernels(bool stack, bool split) {
+        cparams.p5_stack_a = stack;
+        cparams.p5_split_k = split;
+    }
+    void set_solospec_onepass_vd(int32_t V, int32_t D, bool drop) {
+        set_solospec_onepass_vsd(V, 0, D, drop, false);
+    }
+    void set_solospec_onepass_vsd(int32_t V, int32_t S, int32_t D, bool drop, bool suppress) {
+        cparams.solospec_sides = V > 0 ? S : 0;
+        cparams.solospec_suppress_d0 = V > 0 && suppress;
+        cparams.solospec_width = std::max(0, V);
+        cparams.solospec_draft_width = V > 0 ? std::max(0, D) : 0;
+        cparams.solospec_drop_p_prime = V > 0 && D > 0 && drop;
+    }
+    void set_solospec_onepass(int32_t width, bool drop) {
+        set_solospec_onepass_vd(width, width - 1, drop);
+    }
 
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
 
@@ -165,7 +185,7 @@ struct llama_context {
                        ggml_status & ret);
 
     int encode(const llama_batch_ext & batch_inp);
-    int decode(const llama_batch_ext & batch_inp);
+    int decode(const llama_batch_ext & batch_inp, llama_solo_layout solo = {}, std::vector<llama_token> * verified = nullptr, llama_token * solo_ids = nullptr, float * solo_sums = nullptr);
 
     // compat version
     int encode(const llama_batch & batch_inp);
@@ -363,6 +383,8 @@ private:
 
     llama_adapter_cvec_ptr  cvec;
     llama_adapter_loras_ptr loras;
+    llama_adapter_loras loras_reserved; // identities, not dereferenced; adapters must outlive use
+    bool solospec_p1 = false;
 
     llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably
 
@@ -490,6 +512,15 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // P2: a scheduler owns its split graph, transfer buffers and graph allocation.
+    // Never hand a graph from one scheduler to the other, even for identical shapes.
+    bool solospec_p2 = false;
+    bool draft_active = false;
+    ggml_backend_sched_ptr parked_sched;
+    llm_graph_result * parked_result = nullptr;
+    void select_graph_slot(bool draft);
+    int32_t n_rebuilt = 0;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

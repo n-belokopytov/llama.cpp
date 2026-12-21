@@ -1,3 +1,4 @@
+// Modified for the Oneiron SoloSpec P1-P5 integration. See licenses/oneiron/NOTICE.
 #pragma once
 
 #include "llama.h"
@@ -12,6 +13,26 @@
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
+
+// An ordinary batch has depth zero. Physical KV cells never alias.
+struct llama_solo_layout {
+    int32_t depth = 0;
+    llama_adapter_lora * adapter = nullptr;
+
+    bool draft_only = false;
+    bool verify_greedy = false;
+    llama_token selection_mask = LLAMA_TOKEN_NULL;
+
+    static bool valid(int32_t d) { return d >= 1 && d <= UINT16_MAX; }
+    int32_t rows() const { return draft_only ? depth+1 : 3*depth + 2; }
+    int32_t logical(int32_t row) const { return !draft_only && row > depth ? row - depth : row; }
+    bool visible(int32_t query, int32_t key, int32_t window) const {
+        if (!draft_only && query <= depth && key > query) {
+            return false;
+        }
+        return !window || logical(query) - logical(key) < window;
+    }
+};
 
 // keep this struct lightweight
 struct llama_ubatch {
@@ -87,6 +108,7 @@ struct llama_ubatch {
 
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
     std::shared_ptr<data_t> data;
+    llama_solo_layout solo = {};
 };
 
 // a span of a ubatch, see llama_batch_ext_set_pool_span()
@@ -180,6 +202,11 @@ struct llama_batch_ext {
 class llama_batch_allocr {
 public:
     llama_batch_allocr(uint32_t n_pos_per_embd, bool allow_mixed = false);
+
+    // Nonzero only for a P5 batch containing the isolated P' row (packed
+    // index of that row, i.e. V). solospec_draft_width is D for a P5 batch.
+    uint32_t solospec_p_prime = 0;
+    uint32_t solospec_draft_width = 0;
 
     // convert a llama_batch_ext to internal llama_batch and sanitize it
     bool init(

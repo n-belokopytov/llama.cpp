@@ -1,3 +1,4 @@
+// Modified for the Oneiron SoloSpec P1-P5 integration. See licenses/oneiron/NOTICE.
 #include "llama-context.h"
 
 #include "ggml.h"
@@ -334,6 +335,8 @@ llama_context::llama_context(
         cparams.causal_attn = params.attention_type == LLAMA_ATTENTION_TYPE_CAUSAL;
     }
 
+    const char * p5_stack = std::getenv("LLAMA_P5_STACK_A");
+    cparams.p5_stack_a = p5_stack && std::string(p5_stack) == "1";
     cparams.flash_attn = params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED;
     cparams.auto_fa    = params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO;
 
@@ -424,6 +427,8 @@ llama_context::llama_context(
     cparams.training = false;
 
     {
+        const char * p2 = std::getenv("LLAMA_SOLOSPEC_P2");
+        solospec_p2 = p2 && std::string(p2) == "1" && !cparams.pipeline_parallel;
         const char * LLAMA_GRAPH_REUSE_DISABLE = getenv("LLAMA_GRAPH_REUSE_DISABLE");
         graph_reuse_disable = LLAMA_GRAPH_REUSE_DISABLE ? (atoi(LLAMA_GRAPH_REUSE_DISABLE) != 0) : graph_reuse_disable;
 
@@ -677,6 +682,8 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+
+    select_graph_slot(false);
 
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
@@ -996,6 +1003,9 @@ void llama_context::sched_reserve() {
 
     synchronize();
 
+    select_graph_slot(false);
+    parked_result = nullptr;
+    parked_sched.reset();
     const int64_t t_start_us = ggml_time_us();
 
     const uint32_t n_seqs = cparams.n_seq_max;
@@ -1169,6 +1179,12 @@ void llama_context::sched_reserve() {
 
     const int64_t t_end_us = ggml_time_us();
 
+    const char * p1 = std::getenv("LLAMA_SOLOSPEC_P1");
+    solospec_p1 = p1 && std::string(p1) == "1";
+    if (solospec_p1) {
+        loras_reserved = *loras;
+    }
+
     LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
 }
@@ -1282,6 +1298,7 @@ bool llama_context::memory_update(bool optimize) {
             res->reset();
         }
         gf_res_prev_active = nullptr;
+        parked_result = nullptr;
 
         // the memory update graphs use the compute buffer without the MoE cache banks
         if (moe_cache) {
@@ -2009,7 +2026,10 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     if (sampler && can_offload) {
         auto * buft = ggml_backend_dev_buffer_type(model.dev_output());
 
-        sampler->iface->backend_init(sampler, buft, cparams.n_outputs_max_per_seq);
+        const bool complete = sampler->iface->backend_init(sampler, buft, cparams.n_outputs_max_per_seq);
+        if (!complete && static_cast<llama_sampler_chain *>(sampler->ctx)->params.solospec) {
+            return false; // partial chains could export a whole row, or silently omit greedy
+        }
 
         sampling.samplers[seq_id] = sampler;
 
@@ -2052,6 +2072,22 @@ void llama_context::set_adapters_lora(llama_adapter_lora ** adapters, size_t n_a
         }
     }
 
+    // A scale changes the graph, not its bound on workspace. Never clear
+    // an unrelated pending reserve (samplers, embeddings, cvec, etc.).
+    if (solospec_p1 && std::all_of(loras->begin(), loras->end(), [this](const auto & entry) {
+            return loras_reserved.count(entry.first) != 0;
+        })) {
+        return;
+    }
+    // With P2 alone, switching *back* to a reserved scheduler is not a
+    // topology change in that slot. The main scheduler always has capacity
+    // for the empty set. Only reuse a parked draft with its exact adapter
+    // and scale. Never cancel an unrelated pending reserve; process_ubatch
+    // still checks every input and shape before using either graph.
+    if (solospec_p2 && parked_sched && (draft_active ? loras->empty() :
+            parked_result && parked_result->has_adapters(*loras))) {
+        return;
+    }
     sched_need_reserve = true;
 }
 
@@ -2097,12 +2133,40 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    // Reject any split or reordered packed block before the KV write. Each
+    // token belongs to one sequence only; D begins at logical offset one.
+    if (cparams.solospec_width > 0) {
+        const uint32_t width = cparams.solospec_width;
+        const uint32_t draft = (uint32_t) std::max(0, cparams.solospec_draft_width);
+        const bool drop = cparams.solospec_drop_p_prime;
+        const uint32_t sides = cparams.solospec_sides;
+        const uint32_t first = width + sides + !drop;
+        bool ok = draft >= 2 && ubatch.n_tokens == first + draft && ubatch.output;
+        for (uint32_t i = 0; ok && i < ubatch.n_tokens; ++i) {
+            const bool side = i >= width && i < width + sides;
+            const bool prime = !drop && i == width;
+            const llama_seq_id seq = i < width ? 0 : side ? int32_t(2 + i-width) : prime ? 2 : 1;
+            const uint32_t offset = i < width ? i : side ? (i-width == 3 ? 2 : 1) : prime ? 0 : i-first+1;
+            const bool output = !prime && !(cparams.solospec_suppress_d0 && i == first);
+            ok = ubatch.n_seq_id[i] == 1 && ubatch.seq_id[i][0] == seq &&
+                 ubatch.pos[i] == int64_t(ubatch.pos[0]) + offset && bool(ubatch.output[i]) == output &&
+                 (i >= first || !ubatch.type || ubatch.type[i] == 0);
+        }
+        if (!ok) {
+            LLAMA_LOG_ERROR("%s: expected a single SoloSpec V/[S or P']/D ubatch\n", __func__);
+            ret = GGML_STATUS_FAILED;
+            return nullptr;
+        }
+    }
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
     }
 
+    // Use the two existing graph arenas as a direct-mapped cache. The full
+    // topology and every graph input must still pass can_reuse() below.
+    select_graph_slot(solospec_p2 && !cparams.causal_attn && !loras->empty());
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
 
@@ -2116,6 +2180,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         n_reused++;
     } else {
+        n_rebuilt++;
         gf_res_prev_active = nullptr;
         res->reset();
 
@@ -2149,6 +2214,33 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        // Check actual dispatch on rebuild, outside the reused-graph hot path.
+        // An unavailable stack must never be silently recorded as a paired arm.
+        if (cparams.solospec_width && cparams.p5_fast_lora && !loras->empty() &&
+                (cparams.p5_stack_a || cparams.p5_split_k) && model.arch == LLM_ARCH_MUSE_GLIMMER) {
+            const int layers = int(model.layers.size());
+            int joint = 0, partial = 0, reduce = 0;
+            bool valid = true;
+            for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+                auto * node = ggml_graph_node(gf, i);
+                if (strcmp(node->name, "p5.joint") == 0) ++joint;
+                if (node->op != GGML_OP_CUSTOM) continue;
+                const bool tile = strcmp(node->name, "p5.partial") == 0;
+                const bool sum = strcmp(node->name, "p5.reduce") == 0;
+                if (!tile && !sum) continue;
+                auto * be = ggml_backend_sched_get_tensor_backend(sched.get(), node);
+                valid = valid && be && ggml_backend_dev_type(ggml_backend_get_device(be)) == GGML_BACKEND_DEVICE_TYPE_GPU;
+                partial += tile;
+                reduce += sum;
+                joint += sum && node->ne[0] == 192;
+            }
+            const int expected = cparams.p5_split_k ? layers*(cparams.p5_stack_a ? 2 : 4) : 0;
+            if (!valid || partial != expected || reduce != expected || joint != (cparams.p5_stack_a ? layers : 0)) {
+                LLAMA_LOG_ERROR("P5 graph dispatch mismatch: stacked=%d partial=%d reduce=%d\n", joint, partial, reduce);
+                ret = GGML_STATUS_FAILED;
+                return nullptr;
+            }
+        }
         gf_res_prev_active = res;
     }
 
@@ -2437,7 +2529,29 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
-int llama_context::decode(const llama_batch_ext & batch_inp) {
+int llama_context::decode(const llama_batch_ext & batch_inp, llama_solo_layout solo, std::vector<llama_token> * verified, llama_token * solo_ids, float * solo_sums) {
+    const bool select_draft = solo_ids != nullptr;
+    if (solo.depth) {
+        if (!llama_solo_layout::valid(solo.depth) || model.arch != LLM_ARCH_MUSE_GLIMMER ||
+            !solo.adapter || solo.adapter->model != &model || !loras->empty() ||
+            !cparams.causal_attn || n_seq_max() != 1 || batch_inp.n_pos_per_embd != 1 ||
+            batch_inp.tokens.size() != size_t(solo.rows()) || batch_inp.tokens.size() > cparams.n_ubatch ||
+            batch_inp.tokens.size() > cparams.n_batch ||
+            !sampling.samplers.empty()) {
+            return -1;
+        }
+        const int64_t base = batch_inp.tokens.front().pos[0];
+        if (base < 0 || base + solo.rows() > n_ctx_seq()) {
+            return -1;
+        }
+        for (int i = 0; i < solo.rows(); ++i) {
+            const auto & t = batch_inp.tokens[i];
+            if (t.pos[0] != base+i || !t.output || t.seq_ids.size() != 1 || !t.seq_ids.count(0) ||
+                t.has_embd || t.has_state || t.span || t.attn_scope || t.id == LLAMA_TOKEN_NULL) {
+                return -1;
+            }
+        }
+    }
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -2514,6 +2628,28 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
     const uint32_t n_outputs_all = balloc->get_n_outputs();
+
+    balloc->solospec_p_prime = cparams.solospec_drop_p_prime ? 0 : cparams.solospec_width;
+    balloc->solospec_draft_width = (uint32_t) std::max(0, cparams.solospec_draft_width);
+    if (cparams.solospec_width > 0) {
+        const int64_t width  = cparams.solospec_width;
+        const int64_t draft  = cparams.solospec_draft_width;
+        // P' slot rotation is ISWA-specific. Dense Qwen / Llama (including
+        // the Llama-based R1 distill) share the drop-only KV mask route.
+        const bool dense_drop = cparams.solospec_drop_p_prime && (model.arch == LLM_ARCH_QWEN3 ||
+                model.arch == LLM_ARCH_QWEN2 || model.arch == LLM_ARCH_LLAMA);
+        const int64_t sides = cparams.solospec_sides;
+        const int64_t first = width + sides + !cparams.solospec_drop_p_prime;
+        if ((!dense_drop && model.arch != LLM_ARCH_MUSE_GLIMMER) || !cparams.kv_unified || width < 2 || draft < 2 ||
+                (sides && ((sides != 3 && sides != 4) || !cparams.solospec_drop_p_prime ||
+                    (sides == 4 && width < 3) || cparams.n_seq_max < 2 + sides || cparams.causal_attn)) ||
+                width > 12 || draft > 12 || n_tokens_all > 24 || n_tokens_all != first + draft ||
+                n_tokens_all > cparams.n_ubatch || n_outputs_all != width + sides + draft - cparams.solospec_suppress_d0 ||
+                (!loras->empty() && cparams.lora_row_start != first)) {
+            LLAMA_LOG_ERROR("%s: invalid SoloSpec packed configuration\n", __func__);
+            return -1;
+        }
+    }
 
     if (output_all) {
         // require that all tokens are output
@@ -2666,7 +2802,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
 
     do {
-        const auto & ubatch = mctx->get_ubatch();
+        auto ubatch = mctx->get_ubatch();
+        if (solo.depth && ubatch.n_tokens != batch_inp.tokens.size()) {
+            return -1;
+        }
+        ubatch.solo = solo;
 
         // count the outputs in this ubatch
         {
@@ -2745,7 +2885,46 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                size_t skip = 0;
+                if (solo.verify_greedy) {
+                    const int n = solo.depth + 1;
+                    std::vector<llama_token> ids(2*n);
+                    std::vector<float> vals(2*n), sums(n);
+                    auto copy = [&](ggml_tensor * t, void * dst) {
+                        auto * backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+                        ggml_backend_tensor_get_async(backend, t, dst, 0, ggml_nbytes(t));
+                    };
+                    copy(res->verifier.ids,  ids.data());
+                    copy(res->verifier.vals, vals.data());
+                    copy(res->verifier.sums, sums.data());
+                    ggml_backend_sched_synchronize(sched.get());
+
+                    verified->resize(n);
+                    for (int i = 0; i < n; ++i) {
+                        (*verified)[i] = llm_solo_verifier::winner(ids.data() + 2*i, vals.data() + 2*i, sums[i]);
+                        if ((*verified)[i] == LLAMA_TOKEN_NULL) {
+                            verified->clear();
+                            break;
+                        }
+                    }
+                    if (!verified->empty()) {
+                        skip = n*n_vocab;
+                    }
+                }
+                if (!select_draft || !skip) {
+                    const size_t end = (select_draft ? solo.depth+1 : n_outputs)*n_vocab;
+                    ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, skip*sizeof(float), (end-skip)*sizeof(float));
+                }
+                if (select_draft) {
+                    const auto copy = [&](ggml_tensor * t, void * dst) {
+                        GGML_ASSERT(t && ggml_nelements(t) == 2*solo.depth);
+                        auto backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+                        GGML_ASSERT(backend);
+                        ggml_backend_tensor_get_async(backend, t, dst, 0, ggml_nbytes(t));
+                    };
+                    copy(res->t_solo_ids, solo_ids);
+                    copy(res->t_solo_sums, solo_sums);
+                }
             }
         }
 
@@ -2928,6 +3107,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 output_ids[out_ids[i]] = i;
             }
         }
+    }
+
+    if (select_draft) { n_outputs = verified && !verified->empty() ? 0 : solo.depth+1; } else if (verified && !verified->empty()) {
+        // Only the draft rows were copied. Keep batch indices valid for propose().
+        const int n = solo.depth + 1;
+        std::fill_n(output_ids.begin(), n, -1);
+        for (int i = n; i < solo.rows(); ++i) {
+            output_ids[i] = i - n;
+        }
+        n_outputs -= n;
     }
 
     // wait for the computation to finish (automatically done when obtaining the model output)
@@ -3260,8 +3449,22 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
     return static_cast<llm_graph_result *>(gf_res_reserve.get());
 }
 
+void llama_context::select_graph_slot(bool draft) {
+    if (draft == draft_active) {
+        return;
+    }
+    // Both schedulers use the same underlying backends. The SoloSpec caller
+    // synchronizes each pass by reading its sampled tokens or dense logits.
+    std::swap(sched, parked_sched);
+    std::swap(gf_res_prev_active, parked_result);
+    draft_active = draft;
+    if (!sched) {
+        sched_new(sched_params_cur);
+    }
+}
+
 llm_graph_result * llama_context::get_gf_res_prev() {
-    return gf_res_prev[n_outputs > 0].get();
+    return gf_res_prev[solospec_p2 ? !draft_active : n_outputs > 0].get();
 }
 
 // pack sampler outputs into as few sequences as possible before using sequences without samplers
@@ -3338,6 +3541,7 @@ ggml_cgraph * llama_context::graph_reserve(
         res->reset();
     }
     gf_res_prev_active = nullptr;
+    parked_result = nullptr;
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
@@ -3352,7 +3556,11 @@ ggml_cgraph * llama_context::graph_reserve(
 
     auto * res = gf_res_reserve.get();
 
-    const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
+    auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
+    // A reserve is not a decode: its synthetic 512+ rows are not D. Size it
+    // with ordinary matmuls. Real graphs own all extra partial buffers via
+    // gallocr and the dispatch check runs on the actual scheduled graph.
+    gparams.cparams.p5_split_k = false;
 
     res->reset();
 
@@ -4525,6 +4733,7 @@ llama_perf_context_data llama_context::perf_get_data() const {
     data.n_p_eval    = std::max(1, n_p_eval);
     data.n_eval      = std::max(1, n_eval);
     data.n_reused    = std::max(0, n_reused);
+    data.n_rebuilt   = n_rebuilt;
 
     data.n_reallocs_same = n_reallocs_same;
     data.n_reallocs_diff = n_reallocs_diff;
@@ -4537,6 +4746,7 @@ void llama_context::perf_reset() {
     t_eval_us   = n_eval = 0;
     t_p_eval_us = n_p_eval = 0;
     n_reused    = 0;
+    n_rebuilt   = 0;
 
     // note: the reallocation counters are not reset - they track the lifetime totals for this context
 }
@@ -4568,6 +4778,9 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ggml_backend_t             backend = backend_ptr.get();
             ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
             ret[buft].compute += ggml_backend_sched_get_buffer_size(sched.get(), backend);
+            if (parked_sched) {
+                ret[buft].compute += ggml_backend_sched_get_buffer_size(parked_sched.get(), backend);
+            }
         }
     }
     return ret;
@@ -5089,6 +5302,30 @@ void llama_set_causal_attn(llama_context * ctx, bool causal_attn) {
     ctx->set_causal_attn(causal_attn);
 }
 
+void llama_set_solospec_onepass_vsd(llama_context * ctx, int32_t V, int32_t S, int32_t D, bool drop, bool suppress) {
+    ctx->set_solospec_onepass_vsd(V, S, D, drop, suppress);
+}
+
+void llama_set_p5_kernels(llama_context * ctx, bool stack, bool split) {
+    ctx->set_p5_kernels(stack, split);
+}
+
+void llama_set_p5_fast_lora(llama_context * ctx, bool fast) {
+    ctx->set_p5_fast_lora(fast);
+}
+
+void llama_set_lora_row_start(llama_context * ctx, int32_t row_start) {
+    ctx->set_lora_row_start(row_start);
+}
+
+void llama_set_solospec_onepass(llama_context * ctx, int32_t W, bool drop_p_prime) {
+    ctx->set_solospec_onepass(W, drop_p_prime);
+}
+
+void llama_set_solospec_onepass_vd(llama_context * ctx, int32_t V, int32_t D, bool drop_p_prime) {
+    ctx->set_solospec_onepass_vd(V, D, drop_p_prime);
+}
+
 bool llama_get_causal_attn(const llama_context * ctx) {
     return ctx->get_causal_attn();
 }
@@ -5591,6 +5828,46 @@ void llama_opt_epoch(
         idata_split,
         callback_train,
         callback_eval);
+}
+
+int32_t llama_decode_solospec_ids(
+        llama_context * ctx, llama_batch_ext * batch, llama_adapter_lora * adapter,
+        int32_t depth, llama_token mask, std::vector<llama_token> & ids, std::vector<float> & sums, std::vector<llama_token> * verified) {
+    if (!ctx || !batch || !adapter || !llama_solo_layout::valid(depth) || mask == LLAMA_TOKEN_NULL) {
+        return -1;
+    }
+
+    auto * dev = ctx->get_model().dev_output();
+    if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+        ids.clear();
+        sums.clear();
+        return llama_decode_solospec(ctx, batch, adapter, depth, false);
+    }
+
+    ids.resize(2*depth);
+    sums.resize(2*depth);
+    return ctx->decode(*batch, {depth, adapter, false, verified != nullptr, mask}, verified, ids.data(), sums.data());
+}
+
+int32_t llama_decode_solospec_greedy(
+        llama_context * ctx, llama_batch_ext * batch, llama_adapter_lora * adapter,
+        int32_t depth, std::vector<llama_token> & ids) {
+    ids.clear();
+    if (!ctx || !batch || !adapter || !llama_solo_layout::valid(depth)) {
+        return -1;
+    }
+    auto * dev = ctx->get_model().dev_output();
+    if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU || ctx->get_cparams().embeddings) {
+        return llama_decode_solospec(ctx, batch, adapter, depth, false);
+    }
+    return ctx->decode(*batch, {depth, adapter, false, true}, &ids);
+}
+
+int32_t llama_decode_solospec(llama_context * ctx, llama_batch_ext * batch, llama_adapter_lora * adapter, int32_t depth, bool draft_only) {
+    if (!ctx || !batch || !adapter || !llama_solo_layout::valid(depth)) {
+        return -1;
+    }
+    return ctx->decode(*batch, {depth, adapter, draft_only});
 }
 
 int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_ext * batch) {

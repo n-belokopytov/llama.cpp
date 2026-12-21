@@ -1,3 +1,4 @@
+// Modified for the Oneiron SoloSpec P1-P5 integration. See licenses/oneiron/NOTICE.
 // Various helper functions and utilities
 
 #pragma once
@@ -192,6 +193,8 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,    // self-speculative decoding with 3-level n-gram cache
+    COMMON_SPECULATIVE_TYPE_SOLOSPEC,       // Glimmer draft LoRA
+    COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC, // SoloSpec: the target drafts its own block with a LoRA adapter
     COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
 };
 
@@ -400,7 +403,30 @@ struct common_params_speculative_ngram_cache {
     std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
 };
 
+struct common_params_speculative_solospec {
+    std::string lora;          // adapter.gguf; loaded by draft-solospec, attached for the draft pass only
+    int32_t     carry_k = 4;   // 0: MASK rows, 1: top-1 token, >= 2: soft top-k embedding row
+    int32_t     mask_id = -1;  // -1: read solospec.mask_token_id from the adapter
+};
+
 struct common_params_speculative {
+    bool solo_two_pass = false;
+
+    int32_t solo_rows() const {
+        const int32_t d = draft.n_max;
+        // The speculative acceptance callback counts tokens with uint16_t.
+        return d > 0 && d <= UINT16_MAX ? (solo_two_pass ? d+1 : 3*d+2) : 0;
+    }
+
+    bool use_solo() const {
+        for (auto t : types) {
+            if (t == COMMON_SPECULATIVE_TYPE_SOLOSPEC) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
 
     double synth_len = -1.0;
@@ -416,8 +442,11 @@ struct common_params_speculative {
 
     common_params_speculative_ngram_cache ngram_cache;
 
+    common_params_speculative_solospec solospec;
+
     bool has_dft() const {
-        return !draft.mparams.empty();
+        // SoloSpec uses the draft path for an adapter on the target model.
+        return !draft.mparams.empty() && !use_solo();
     }
 
     bool has_synth() const {
@@ -431,7 +460,8 @@ struct common_params_speculative {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC;
         });
 
         return needs_rs_seq ? draft.n_max : 0u;

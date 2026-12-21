@@ -1,3 +1,4 @@
+// Modified for the Oneiron SoloSpec P1-P5 integration. See licenses/oneiron/NOTICE.
 #include <algorithm>
 #include <cstdint>
 
@@ -8,7 +9,7 @@
 
 static __global__ void argmax_f32(
         const float * __restrict__ x, int32_t * __restrict__ dst,
-        const int32_t ncols, const int64_t s00, const int64_t s01) {
+        const int32_t ncols, const int64_t s00, const int64_t s01, bool first_id) {
     const int64_t row = blockIdx.x;
 
     float maxval = -INFINITY;
@@ -27,7 +28,7 @@ static __global__ void argmax_f32(
     for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
         const float val = ggml_cuda_shfl_xor(maxval, offset, WARP_SIZE);
         const int   col = ggml_cuda_shfl_xor(argmax, offset, WARP_SIZE);
-        if (val > maxval) {
+        if (val > maxval || (first_id && val == maxval && col >= 0 && col < argmax)) {
             maxval = val;
             argmax = col;
         }
@@ -56,7 +57,7 @@ static __global__ void argmax_f32(
             for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
                 const float val = ggml_cuda_shfl_xor(maxval, offset, WARP_SIZE);
                 const int   col = ggml_cuda_shfl_xor(argmax, offset, WARP_SIZE);
-                if (val > maxval) {
+                if (val > maxval || (first_id && val == maxval && col >= 0 && col < argmax)) {
                     maxval = val;
                     argmax = col;
                 }
@@ -93,5 +94,5 @@ void ggml_cuda_argmax(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const dim3 blocks_num(num_blocks, 1, 1);
 
     argmax_f32<<<blocks_num, blocks_dim, 0, stream>>>(
-        src0_d, dst_d, ne00, src0->nb[0] / sizeof(float), src0->nb[1] / sizeof(float));
+        src0_d, dst_d, ne00, src0->nb[0] / sizeof(float), src0->nb[1] / sizeof(float), dst->op_params[0] != 0);
 }

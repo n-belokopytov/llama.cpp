@@ -1,4 +1,6 @@
+// Modified for the Oneiron SoloSpec P1-P5 integration. See licenses/oneiron/NOTICE.
 #include "models.h"
+#include "llama-cparams.h"
 
 void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -112,7 +114,7 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
             cb(cur, "attn_out", il);
 
-            if (il == n_layer - 1 && inp_out_ids) {
+            if (il == n_layer - 1 && inp_out_ids && !cparams.solospec_suppress_d0) {
                 cur      = ggml_get_rows(ctx0, cur,      inp_out_ids);
                 attn_inp = ggml_get_rows(ctx0, attn_inp, inp_out_ids);
                 inpSA    = ggml_get_rows(ctx0, inpSA,    inp_out_ids);
@@ -167,6 +169,12 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
     // final norm
     cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
     cb(cur, "result_norm", -1);
+    // D[0] stays in the full last gate, O projection, FFN and final norm.
+    // Gather only now: the suppressed row has complete hidden state and KV.
+    if (cparams.solospec_suppress_d0) {
+        GGML_ASSERT(inp_out_ids && cparams.solospec_width > 0);
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
     res->t_embd = cur;
 
     // lm_head, followed by output multiplier

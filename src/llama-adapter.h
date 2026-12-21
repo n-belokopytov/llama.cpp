@@ -1,3 +1,4 @@
+// Modified for the Oneiron SoloSpec P1-P5 integration. See licenses/oneiron/NOTICE.
 #pragma once
 
 #include "llama.h"
@@ -48,6 +49,9 @@ using llama_adapter_cvec_ptr = std::shared_ptr<llama_adapter_cvec>;
 struct llama_adapter_lora_weight {
     ggml_tensor * a = nullptr;
     ggml_tensor * b = nullptr;
+    // Optional read-only [input, 3*rank] cache, never part of the GGUF.
+    ggml_tensor * stacked_a = nullptr;
+    int stack_index = -1;
 
     // get actual scale based on rank and alpha
     float get_scale(float alpha, float adapter_scale) const {

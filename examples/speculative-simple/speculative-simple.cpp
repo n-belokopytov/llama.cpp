@@ -1,3 +1,4 @@
+// Modified for the Oneiron SoloSpec P1-P5 integration. See licenses/oneiron/NOTICE.
 #include "arg.h"
 #include "common.h"
 #include "sampling.h"
@@ -168,6 +169,10 @@ int main(int argc, char ** argv) {
     const auto t_dec_start = ggml_time_us();
 
     while (true) {
+        // budget exhausted (including -n 0): stop before sampling another token
+        if (params.n_predict >= 0 && n_predict >= params.n_predict) {
+            break;
+        }
         // generate or reuse draft tokens
         //
         // this is the most important part of the speculation. the more probable tokens that are provided here
@@ -296,12 +301,26 @@ int main(int argc, char ** argv) {
             continue;
         }
 
-        common_speculative_accept(spec, seq_id, ids.size() - 1);
+        const size_t n_ids_full = ids.size();
+        size_t       n_commit   = n_ids_full;
+        if (params.n_predict >= 0) {
+            n_commit = std::min(n_commit, (size_t) std::max(params.n_predict - n_predict, 0));
+        }
+        for (size_t i = 0; i < n_commit; ++i) {
+            if (llama_vocab_is_eog(vocab, ids[i])) {
+                n_commit = i + 1; // the EOG counts; later ids in this batch do not
+                break;
+            }
+        }
+        const size_t n_accept_commit = std::min(n_commit, n_ids_full - 1);
+        ids.resize(n_commit);
+
+        common_speculative_accept(spec, seq_id, n_accept_commit);
 
         // full acceptance: consume the draft and commit accepted tokens
-        n_past    += ids.size() - 1;
+        n_past    += n_accept_commit;
         n_drafted += n_draft; // note: we ignore the discarded small drafts
-        n_accept  += ids.size() - 1;
+        n_accept  += n_accept_commit;
         n_predict += ids.size();
 
         // process the accepted tokens and update contexts
@@ -343,7 +362,7 @@ int main(int argc, char ** argv) {
             }
         }
 
-        if ((params.n_predict >= 0 && n_predict > params.n_predict) || has_eos) {
+        if ((params.n_predict >= 0 && n_predict >= params.n_predict) || has_eos) {
             break;
         }
     }
@@ -362,7 +381,7 @@ int main(int argc, char ** argv) {
     LOG_INF("n_predict = %d\n", n_predict);
     LOG_INF("n_drafted = %d\n", n_drafted);
     LOG_INF("n_accept  = %d\n", n_accept);
-    LOG_INF("accept    = %.3f%%\n", 100.0f * n_accept / n_drafted);
+    LOG_INF("accept    = %.3f%%\n", n_drafted ? 100.0f * n_accept / n_drafted : 0.0f);
 
     LOG_INF("\n");
     LOG_INF("draft:\n\n");

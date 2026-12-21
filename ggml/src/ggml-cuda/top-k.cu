@@ -1,3 +1,4 @@
+// Modified for the Oneiron SoloSpec P1-P5 integration. See licenses/oneiron/NOTICE.
 #include "common-context.cuh"
 #include "common-reduce.cuh"
 #include "argsort.cuh"
@@ -84,8 +85,9 @@ static int next_power_of_2(int x) {
     return n;
 }
 
-static __device__ __forceinline__ uint32_t top_k_float_to_ordered(float value) {
-    const uint32_t bits = __float_as_uint(value);
+static __device__ __forceinline__ uint32_t top_k_float_to_ordered(float value, bool first_id) {
+    uint32_t bits = __float_as_uint(value);
+    if (first_id && bits == 0x80000000U) bits = 0; // compare -0 and +0 as equal
     const uint32_t mask = (uint32_t) (-(int32_t) (bits >> 31)) | 0x80000000U;
     return bits ^ mask;
 }
@@ -113,7 +115,7 @@ static __global__ void top_k_radix_histogram(
         int ncols,
         int block_cols,
         int blocks_per_row,
-        int shift) {
+        int shift, bool first_id) {
     constexpr int NBINS = 1 << RADIX_BITS;
 
     const int row = blockIdx.x / blocks_per_row;
@@ -129,7 +131,7 @@ static __global__ void top_k_radix_histogram(
 
     const top_k_radix_state state = states[row];
     for (int64_t col = col_begin + tid; col < col_end; col += BLOCK_SIZE) {
-        const uint32_t key = top_k_float_to_ordered(row_src[col]);
+        const uint32_t key = top_k_float_to_ordered(row_src[col], first_id);
         if ((key & state.prefix_mask) == state.prefix) {
             atomicAdd(&histogram[(key >> shift) & (NBINS - 1)], 1);
         }
@@ -182,7 +184,7 @@ static __global__ void top_k_radix_gather(
         int ncols,
         int block_cols,
         int k,
-        int blocks_per_row) {
+        int blocks_per_row, bool first_id) {
     constexpr int NBINS     = 1 << RADIX_BITS;
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps    = BLOCK_SIZE / warp_size;
@@ -205,7 +207,7 @@ static __global__ void top_k_radix_gather(
 
     int nties = 0;
     for (int64_t col = warp_begin + lane; col < warp_end; col += warp_size) {
-        const uint32_t key = top_k_float_to_ordered(row_src[col]);
+        const uint32_t key = top_k_float_to_ordered(row_src[col], first_id);
         if (key > threshold) {
             const int pos = atomicAdd(&state->greater_count, 1);
             row_dst[pos] = col;
@@ -239,7 +241,7 @@ static __global__ void top_k_radix_gather(
     const int pos_end = min(pos + nties, rank);
     for (int64_t tile = warp_begin; tile < warp_end && pos < pos_end; tile += warp_size) {
         const int64_t col    = tile + lane;
-        const bool    is_tie = col < warp_end && top_k_float_to_ordered(row_src[col]) == threshold;
+        const bool    is_tie = col < warp_end && top_k_float_to_ordered(row_src[col], first_id) == threshold;
 
         const ggml_cuda_thread_mask_t ties = ggml_cuda_ballot(is_tie);
         const int tie_pos = pos + ggml_cuda_popc(ties & (((ggml_cuda_thread_mask_t) 1 << lane) - 1));
@@ -252,7 +254,7 @@ static __global__ void top_k_radix_gather(
 
 static void top_k_radix_cuda(
         ggml_cuda_pool & pool,
-        const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
+        const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream, bool first_id = false) {
     constexpr int BLOCK_SIZE = 256;
     constexpr int RADIX_BITS = 8;
     constexpr int NBINS = 1 << RADIX_BITS;
@@ -277,14 +279,14 @@ static void top_k_radix_cuda(
         for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
             top_k_radix_histogram<BLOCK_SIZE, RADIX_BITS>
                 <<<row_grid, BLOCK_SIZE, 0, stream>>>(
-                    src, states, histograms, ncols, block_cols, blocks_per_row, shift);
+                    src, states, histograms, ncols, block_cols, blocks_per_row, shift, first_id);
             top_k_radix_select<BLOCK_SIZE, RADIX_BITS>
                 <<<iter_nrows, BLOCK_SIZE, 0, stream>>>(histograms, states, blocks_per_row, shift);
         }
 
         top_k_radix_gather<BLOCK_SIZE, RADIX_BITS>
             <<<row_grid, BLOCK_SIZE, 0, stream>>>(
-                src, dst, histograms, states, ncols, block_cols, k, blocks_per_row);
+                src, dst, histograms, states, ncols, block_cols, k, blocks_per_row, first_id);
 
         src += (size_t) ncols * iter_nrows;
         dst += (size_t) k     * iter_nrows;
@@ -334,6 +336,13 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t    nrows = ggml_nrows(src0);
     const int64_t    k     = dst->ne[0];
     ggml_cuda_pool & pool  = ctx.pool();
+
+    // The radix gather fills threshold ties in column order. DeviceTopK, in
+    // contrast, explicitly requests non-deterministic ties for single rows.
+    if (dst->op_params[0]) {
+        top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream, true);
+        return;
+    }
 
     const int device = ggml_cuda_get_device();
 
