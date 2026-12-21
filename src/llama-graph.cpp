@@ -1636,6 +1636,7 @@ void llm_graph_result::reset() {
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
+    verifier      = {};
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_embd_span   = nullptr;
@@ -4820,6 +4821,15 @@ void llm_graph_context::build_logits() const {
     // the models declare t_logits without expanding it, so the LM head is computed only when it is expanded here
     if (res->t_logits != nullptr) {
         ggml_build_forward_expand(gf, res->t_logits);
+        if (ubatch.solo.verify_greedy) {
+            auto & verifier = res->verifier;
+            verifier = llm_solo_verify(ctx0, res->t_logits, ubatch.solo.depth + 1);
+            ggml_set_output(verifier.ids);
+            ggml_set_output(verifier.vals);
+            ggml_set_output(verifier.sums);
+            ggml_build_forward_expand(gf, verifier.vals);
+            ggml_build_forward_expand(gf, verifier.sums);
+        }
     }
 }
 

@@ -454,6 +454,42 @@ struct common_sampler * common_sampler_init(
     return result;
 }
 
+bool common_sampler_can_verify_greedy(const common_sampler * smpl, const llama_vocab * vocab) {
+    if (!smpl || smpl->grmr || smpl->rbudget) {
+        return false;
+    }
+    const auto & p = smpl->params;
+    int32_t n_suppress = 0;
+    llama_vocab_get_suppress_tokens(vocab, &n_suppress);
+    if (!p.backend_sampling || p.mirostat || p.n_probs || n_suppress || !p.logit_bias.empty() ||
+            p.temp != 0 || p.dynatemp_range != 0 || p.samplers.empty() ||
+            p.samplers.back() != COMMON_SAMPLER_TYPE_TEMPERATURE) {
+        return false;
+    }
+
+    // Restrict the fast path to chains that preserve a unique maximum.
+    for (auto type : p.samplers) {
+        switch (type) {
+            case COMMON_SAMPLER_TYPE_TOP_K:
+            case COMMON_SAMPLER_TYPE_TOP_P:
+            case COMMON_SAMPLER_TYPE_MIN_P:
+            case COMMON_SAMPLER_TYPE_TEMPERATURE:
+                break;
+            case COMMON_SAMPLER_TYPE_PENALTIES:
+                if (p.penalty_repeat != 1 || p.penalty_freq != 0 || p.penalty_present != 0) {
+                    return false;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_DRY:         if (p.dry_multiplier != 0) { return false; } break;
+            case COMMON_SAMPLER_TYPE_XTC:         if (p.xtc_probability != 0) { return false; } break;
+            case COMMON_SAMPLER_TYPE_TYPICAL_P:   if (p.typ_p != 1) { return false; } break;
+            case COMMON_SAMPLER_TYPE_TOP_N_SIGMA: if (p.top_n_sigma >= 0) { return false; } break;
+            default: return false;
+        }
+    }
+    return true;
+}
+
 void common_sampler_free(struct common_sampler * gsmpl) {
     if (!gsmpl) {
         return;
@@ -695,7 +731,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     return id;
 }
 
-std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first) {
+std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first, const llama_tokens & greedy_ids) {
     GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
 
     std::vector<llama_token> result;
@@ -703,9 +739,14 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 
     const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
 
+    GGML_ASSERT(greedy_ids.empty() || greedy_ids.size() == idxs.size());
+    auto sample = [&](size_t i) {
+        return greedy_ids.empty() ? common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first) : greedy_ids[i];
+    };
+
     size_t i = 0;
     for (; i < draft.size(); i++) {
-        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+        const llama_token id = sample(i);
 
         common_sampler_accept(gsmpl, id, true);
 
@@ -719,7 +760,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     }
 
     if (i == draft.size()) {
-        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+        const llama_token id = sample(i);
 
         common_sampler_accept(gsmpl, id, true);
 

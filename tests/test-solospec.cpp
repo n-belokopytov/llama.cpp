@@ -1,4 +1,5 @@
-#include "../src/llama-batch.h"
+#include "../src/llama-graph.h"
+#include "ggml-cpu.h"
 #include "speculative.h"
 
 #include <climits>
@@ -10,7 +11,32 @@ static void check(bool result) {
     }
 }
 
+static void test_verifier() {
+    ggml_context_ptr ctx(ggml_init({ 2*1024*1024, nullptr, false }));
+    auto * logits = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 4, 5);
+    ggml_set_f32(logits, 0.0f);
+    const float rows[][4] = { {4,9,2,1}, {0,2,2,5}, {0,9,9,5}, {0,INFINITY,7,3} };
+    for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 4; ++j) {
+            ggml_set_f32_1d(logits, 4*i+j, rows[i][j]);
+        }
+    }
+    const auto v = llm_solo_verify(ctx.get(), logits, 4);
+    auto * gf = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(gf, v.vals);
+    ggml_build_forward_expand(gf, v.sums);
+    check(ggml_graph_compute_with_ctx(ctx.get(), gf, 1) == GGML_STATUS_SUCCESS);
+    check(ggml_nelements(v.ids) == 8 && ggml_nelements(v.vals) == 8 && ggml_nelements(v.sums) == 4);
+    auto winner = [&](int i) {
+        return v.winner(static_cast<llama_token *>(v.ids->data) + 2*i,
+                        static_cast<float *>(v.vals->data) + 2*i, ggml_get_f32_1d(v.sums, i));
+    };
+    check(winner(0) == 1 && winner(1) == 3);
+    check(winner(2) == LLAMA_TOKEN_NULL && winner(3) == LLAMA_TOKEN_NULL);
+}
+
 int main() {
+    test_verifier();
     for (int d : { INT_MIN, -1, 0, 65536, INT_MAX }) {
         check(!llama_solo_layout::valid(d));
     }
