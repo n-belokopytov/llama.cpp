@@ -487,6 +487,17 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return false;
     }
     if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
+        // On SM 120, MMF launches only two blocks for these narrow outputs.
+        // Use the F16 GEMM directly to keep F32 accumulation and output.
+        if (cc == GGML_CUDA_CC_BLACKWELL && src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32 &&
+                ne01 == 64 && ne11 > MMVF_MAX_BATCH_SIZE && ne11 <= 16 &&
+                ne00 >= 4096 && ne00 <= 8192 && ne00 % 512 == 0 &&
+                ggml_is_matrix(src0) && ggml_is_matrix(src1) &&
+                ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+                ggml_prec_get_acc(dst) == GGML_PREC_UNDEFINED && ggml_prec_get_src(dst, 1) == GGML_PREC_UNDEFINED &&
+                !ggml_get_src_scale(dst, 0) && !ggml_get_src_scale(dst, 1)) {
+            return ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, src0, src1, dst);
+        }
         if (dst->type != GGML_TYPE_F32) {
             // MMF writes only F32
             ggml_cuda_mul_mat_via_type(ctx, dst, GGML_TYPE_F32, [&](ggml_tensor * dst_f32) {
