@@ -27,8 +27,13 @@ void quantize_mmq_q8_1_cuda(
 //   qs: int4[4][32], [j][lane] holds the B fragments of sub-blocks 2j and 2j+1 of lane (g, t): the values [4t, 4t + 4) and [16 + 4t, 16 + 4t + 4) of column g.
 //   ds: int4[4][4], [t][j] holds d (D4, float) or (d, sum) (DS4, half2) of the columns 2t and 2t+1 for sub-block 2j, then 2j+1.
 // The column groups of a unit are adjacent, columns beyond ne1 are zero.
+static constexpr int MMQ_FEW_MAX_NCG   = 3; // max. number of column groups
 static constexpr int MMQ_FEW_NCOLS     = 8; // src1 columns per column group
 static constexpr int MMQ_FEW_Q8_1_INT4 = 4*WARP_SIZE + 4*4; // int4 per 256 values and column group
+
+static inline size_t mmq_few_scratch_size(int64_t ne0) {
+    return size_t(ne0 / QK_K)*MMQ_FEW_MAX_NCG*MMQ_FEW_Q8_1_INT4*sizeof(int4);
+}
 
 // nvfp4_order: the value order of block_nvfp4 within 16 values, see quantize_mmq_few_q8_1.
 void quantize_mmq_few_q8_1_cuda(

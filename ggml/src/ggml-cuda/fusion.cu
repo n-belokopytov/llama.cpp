@@ -13,6 +13,7 @@
 #include "mmvq.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
+#include "quantize.cuh"
 #include "rope.cuh"
 #include "snake.cuh"
 #include "softcap.cuh"
@@ -2793,6 +2794,7 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
     struct producer_info {
         int norm; // the RMS_NORM, the MUL is norm + 1
         int last; // the last node that may read the converted rows, -1 if none
+        int few_readers = 0;
     };
     std::unordered_map<const ggml_tensor *, producer_info> producers;
 
@@ -2830,6 +2832,9 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         auto it = producers.find(ggml_cuda_convert_producer(src1));
         if (it != producers.end() && j > it->second.norm + 1 && it->first->ne[0] == src1->ne[0]) {
             it->second.last = std::max(it->second.last, ggml_cuda_convert_chain_end(cgraph, j));
+            if (node->op == GGML_OP_MUL_MAT && src0->type == GGML_TYPE_Q8_0 && src1 == it->first) {
+                ++it->second.few_readers;
+            }
         }
     }
 
@@ -2837,9 +2842,14 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         if (info.last < 0) {
             continue;
         }
-        // sized for the largest MMVQ batch, so the size does not depend on the batch size
+        // Reserve for the largest eligible batch so the size stays independent of the batch size.
         const int64_t ne0_padded = GGML_PAD(producer->ne[0], MATRIX_ROW_PADDING);
-        const size_t  nbytes     = (size_t) MMVQ_MAX_BATCH_SIZE * ne0_padded/QK8_1 * sizeof(block_q8_1);
+        size_t nbytes = (size_t) MMVQ_MAX_BATCH_SIZE * ne0_padded/QK8_1 * sizeof(block_q8_1);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        if (info.few_readers > 1 && producer->type == GGML_TYPE_F32 && producer->ne[0] % QK_K == 0) {
+            nbytes = std::max(nbytes, mmq_few_scratch_size(producer->ne[0]));
+        }
+#endif
         ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.norm], cgraph->nodes[info.last]);
         const_cast<ggml_tensor *>(producer)->extra = scratch;
         scratch->extra = const_cast<ggml_tensor *>(producer);

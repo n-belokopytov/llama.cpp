@@ -167,6 +167,13 @@ struct ggml_cuda_internal_async;
 enum ggml_cuda_convert_param {
     GGML_CUDA_CONVERT_PARAM_NROWS = 0, // rows written in the current graph_compute call, 0: none
     GGML_CUDA_CONVERT_PARAM_TYPE  = 1, // ggml_type of the rows
+    GGML_CUDA_CONVERT_PARAM_FEW   = 2, // few-row MMQ scratch state, cleared after graph_compute
+};
+
+enum ggml_cuda_few_state {
+    GGML_CUDA_FEW_UNUSED = 0,
+    GGML_CUDA_FEW_EMPTY,
+    GGML_CUDA_FEW_Q8_D4,
 };
 
 // the convert scratch of a producer, or nullptr; only the MUL of a fused RMS_NORM -> MUL has one
