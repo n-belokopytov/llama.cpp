@@ -2469,7 +2469,7 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
-int llama_context::decode(const llama_batch_ext & batch_inp, llama_solo_layout solo) {
+int llama_context::decode(const llama_batch_ext & batch_inp, llama_solo_layout solo, std::vector<llama_token> * verified) {
     if (solo.depth) {
         if (!llama_solo_layout::valid(solo.depth) || model.arch != LLM_ARCH_MUSE_GLIMMER ||
             !solo.adapter || solo.adapter->model != &model || !loras->empty() ||
@@ -2807,7 +2807,34 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_solo_layout s
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                size_t skip = 0;
+                if (solo.verify_greedy) {
+                    const int n = solo.depth + 1;
+                    std::vector<llama_token> ids(2*n);
+                    std::vector<float> vals(2*n), sums(n);
+                    auto copy = [&](ggml_tensor * t, void * dst) {
+                        auto * backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+                        ggml_backend_tensor_get_async(backend, t, dst, 0, ggml_nbytes(t));
+                    };
+                    copy(res->verifier.ids,  ids.data());
+                    copy(res->verifier.vals, vals.data());
+                    copy(res->verifier.sums, sums.data());
+                    ggml_backend_sched_synchronize(sched.get());
+
+                    verified->resize(n);
+                    for (int i = 0; i < n; ++i) {
+                        (*verified)[i] = llm_solo_verifier::winner(ids.data() + 2*i, vals.data() + 2*i, sums[i]);
+                        if ((*verified)[i] == LLAMA_TOKEN_NULL) {
+                            verified->clear();
+                            break;
+                        }
+                    }
+                    if (!verified->empty()) {
+                        skip = n*n_vocab;
+                    }
+                }
+                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out,
+                        skip*sizeof(float), (n_outputs*n_vocab - skip)*sizeof(float));
             }
         }
 
@@ -2990,6 +3017,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_solo_layout s
                 output_ids[out_ids[i]] = i;
             }
         }
+    }
+
+    if (verified && !verified->empty()) {
+        // Only the draft rows were copied. Keep batch indices valid for propose().
+        const int n = solo.depth + 1;
+        std::fill_n(output_ids.begin(), n, -1);
+        for (int i = n; i < solo.rows(); ++i) {
+            output_ids[i] = i - n;
+        }
+        n_outputs -= n;
     }
 
     // wait for the computation to finish (automatically done when obtaining the model output)
@@ -5653,6 +5690,20 @@ void llama_opt_epoch(
         idata_split,
         callback_train,
         callback_eval);
+}
+
+int32_t llama_decode_solospec_greedy(
+        llama_context * ctx, llama_batch_ext * batch, llama_adapter_lora * adapter,
+        int32_t depth, std::vector<llama_token> & ids) {
+    ids.clear();
+    if (!ctx || !batch || !adapter || !llama_solo_layout::valid(depth)) {
+        return -1;
+    }
+    auto * dev = ctx->get_model().dev_output();
+    if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU || ctx->get_cparams().embeddings) {
+        return llama_decode_solospec(ctx, batch, adapter, depth, false);
+    }
+    return ctx->decode(*batch, {depth, adapter, false, true}, &ids);
 }
 
 int32_t llama_decode_solospec(llama_context * ctx, llama_batch_ext * batch, llama_adapter_lora * adapter, int32_t depth, bool draft_only) {

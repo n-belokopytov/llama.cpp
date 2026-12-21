@@ -5,6 +5,7 @@
 #include "llama-hparams.h"
 #include "llama-adapter.h"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <vector>
@@ -939,6 +940,7 @@ struct llm_graph_params {
     bool allow_reuse(const llm_graph_params & other) const {
         // first check the ubatch
         bool can_reuse_ubatch =
+            ubatch.solo.verify_greedy == other.ubatch.solo.verify_greedy &&
             ubatch.solo.draft_only == other.ubatch.solo.draft_only &&
             ubatch.solo.depth   == other.ubatch.solo.depth &&
             ubatch.solo.adapter == other.ubatch.solo.adapter &&
@@ -1024,6 +1026,27 @@ struct llm_graph_fused_node {
     int il;
 };
 
+struct llm_solo_verifier {
+    ggml_tensor * ids;
+    ggml_tensor * vals;
+    ggml_tensor * sums;
+
+    static llama_token winner(const llama_token * ids, const float * vals, float sum) {
+        if (!std::isfinite(sum) || vals[0] == vals[1]) {
+            return LLAMA_TOKEN_NULL;
+        }
+        return ids[vals[1] > vals[0]];
+    }
+};
+
+inline llm_solo_verifier llm_solo_verify(ggml_context * ctx, ggml_tensor * logits, int n) {
+    // Keep the runner-up to detect ties. Backend top-k need not be stable or sorted.
+    auto * v = ggml_view_2d(ctx, logits, logits->ne[0], n, logits->nb[1], 0);
+    auto * ids = ggml_top_k(ctx, v, 2);
+    auto * vals = ggml_get_rows(ctx, ggml_reshape_3d(ctx, v, 1, logits->ne[0], n), ids);
+    return { ids, vals, ggml_sum_rows(ctx, v) };
+}
+
 class llm_graph_result {
 public:
     llm_graph_result(int64_t max_nodes);
@@ -1074,6 +1097,7 @@ public:
     ggml_tensor * t_inp_tokens  = nullptr;
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
     ggml_tensor * t_logits      = nullptr;
+    llm_solo_verifier verifier = {};
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span

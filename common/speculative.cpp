@@ -298,7 +298,7 @@ struct common_speculative_solo final : common_speculative_impl {
         next.clear();
     }
 
-    int decode(common_batch & b) {
+    int decode(common_batch & b, llama_tokens * greedy_ids) {
         if (pending < 0) {
             return llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b.get());
         }
@@ -314,7 +314,9 @@ struct common_speculative_solo final : common_speculative_impl {
         for (int i = 0; i < 2*n_max+1; ++i) {
             packed.add(mask, base+n_max+1+i, 0, true);
         }
-        const int ret = llama_decode_solospec(ctx, packed.get(), adapter.get(), n_max, false);
+        const int ret = greedy_ids && !two_pass
+            ? llama_decode_solospec_greedy(ctx, packed.get(), adapter.get(), n_max, *greedy_ids)
+            : llama_decode_solospec(ctx, packed.get(), adapter.get(), n_max, false);
         if (ret != 0) {
             return ret == 1 ? -2 : ret;
         }
@@ -3719,9 +3721,13 @@ common_speculative * common_speculative_init(common_params_speculative & params,
     return result.release();
 }
 
-int common_speculative_decode(common_speculative * spec, llama_context * ctx, common_batch & batch) {
+int common_speculative_decode(common_speculative * spec, llama_context * ctx, common_batch & batch,
+                              llama_tokens * greedy_ids) {
+    if (greedy_ids) {
+        greedy_ids->clear();
+    }
     if (spec && spec->impls.size() == 1 && spec->impls[0]->type == COMMON_SPECULATIVE_TYPE_SOLOSPEC) {
-        return static_cast<common_speculative_solo *>(spec->impls[0].get())->decode(batch);
+        return static_cast<common_speculative_solo *>(spec->impls[0].get())->decode(batch, greedy_ids);
     }
     return llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
 }
