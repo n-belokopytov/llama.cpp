@@ -5,6 +5,7 @@
 #include "llama-hparams.h"
 #include "llama-adapter.h"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <vector>
@@ -939,6 +940,7 @@ struct llm_graph_params {
     bool allow_reuse(const llm_graph_params & other) const {
         // first check the ubatch
         bool can_reuse_ubatch =
+            ubatch.solo.selection_mask == other.ubatch.solo.selection_mask &&
             ubatch.solo.draft_only == other.ubatch.solo.draft_only &&
             ubatch.solo.depth   == other.ubatch.solo.depth &&
             ubatch.solo.adapter == other.ubatch.solo.adapter &&
@@ -1024,6 +1026,22 @@ struct llm_graph_fused_node {
     int il;
 };
 
+struct llm_solo_selection {
+    ggml_tensor * ids;
+    ggml_tensor * sums;
+};
+
+inline llm_solo_selection llm_solo_select(ggml_context * ctx, ggml_tensor * logits, const llama_solo_layout & solo) {
+    // Skip the verifier and D[0]. The accepted prefix selects a window of D[1..2*depth].
+    const int d = solo.depth;
+    auto * draft = ggml_view_2d(ctx, logits, logits->ne[0], 2*d, logits->nb[1], (d+2)*logits->nb[1]);
+    // Check finiteness before masking. Only the draft rows use backend tie breaking.
+    auto * sums = ggml_sum_rows(ctx, draft);
+    auto * neg = ggml_fill(ctx, sums, -INFINITY);
+    auto * filtered = ggml_set_2d(ctx, draft, neg, draft->nb[1], solo.selection_mask*sizeof(float));
+    return {ggml_argmax(ctx, filtered), sums};
+}
+
 class llm_graph_result {
 public:
     llm_graph_result(int64_t max_nodes);
@@ -1074,6 +1092,8 @@ public:
     ggml_tensor * t_inp_tokens  = nullptr;
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
     ggml_tensor * t_logits      = nullptr;
+    ggml_tensor * t_solo_ids    = nullptr;
+    ggml_tensor * t_solo_sums   = nullptr;
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span

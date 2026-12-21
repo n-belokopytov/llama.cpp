@@ -226,14 +226,17 @@ struct common_speculative_solo final : common_speculative_impl {
     llama_context * ctx;
     llama_adapter_lora_ptr adapter;
     const bool two_pass;
+    const bool backend_sampling;
     const int32_t rows;
     llama_tokens next;
+    llama_tokens selected;
+    std::vector<float> sums;
     llama_pos pending = -1;
     bool ready = false;
 
     common_speculative_solo(const common_params_speculative & p, uint32_t count)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_SOLOSPEC, count, p.draft.n_max),
-          ctx(p.draft.ctx_tgt), two_pass(p.solo_two_pass), rows(p.solo_rows()) {
+          ctx(p.draft.ctx_tgt), two_pass(p.solo_two_pass), backend_sampling(p.draft.backend_sampling), rows(p.solo_rows()) {
         if (!ctx || count != 1 || !rows || p.draft.mparams.path.empty() ||
                 llama_n_ubatch(ctx) < uint32_t(rows) || llama_n_batch(ctx) < uint32_t(rows) ||
                 llama_n_ctx_seq(ctx) < uint32_t(rows)) {
@@ -314,7 +317,9 @@ struct common_speculative_solo final : common_speculative_impl {
         for (int i = 0; i < 2*n_max+1; ++i) {
             packed.add(mask, base+n_max+1+i, 0, true);
         }
-        const int ret = llama_decode_solospec(ctx, packed.get(), adapter.get(), n_max, false);
+        const int ret = !backend_sampling
+            ? llama_decode_solospec(ctx, packed.get(), adapter.get(), n_max, false)
+            : llama_decode_solospec_ids(ctx, packed.get(), adapter.get(), n_max, mask, selected, sums);
         if (ret != 0) {
             return ret == 1 ? -2 : ret;
         }
@@ -331,7 +336,19 @@ struct common_speculative_solo final : common_speculative_impl {
             return;
         }
         ready = false;
-        propose(next, n_max+2+accepted);
+        if (selected.empty()) {
+            propose(next, n_max+2+accepted);
+            return;
+        }
+        const int n = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+        // The compact output starts at D[1]. Skip the accepted prefix.
+        for (int i = accepted; i < accepted + n_max; ++i) {
+            if (!std::isfinite(sums[i]) || selected[i] < 0 || selected[i] >= n || selected[i] == mask) {
+                next.clear();
+                return;
+            }
+            next.push_back(selected[i]);
+        }
     }
 
     void propose(llama_tokens & result, int first) {

@@ -1,4 +1,5 @@
-#include "../src/llama-batch.h"
+#include "../src/llama-graph.h"
+#include "ggml-cpu.h"
 #include "speculative.h"
 
 #include <climits>
@@ -10,7 +11,31 @@ static void check(bool result) {
     }
 }
 
+static void test_selection() {
+    ggml_context_ptr ctx(ggml_init({ 2*1024*1024, nullptr, false }));
+    const llama_solo_layout layout{2, nullptr, false, 1};
+    auto * logits = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 4, layout.rows());
+    ggml_set_f32(logits, 0.0f);
+    // Four verifier/anchor rows, then four candidates. Column 1 is the mask.
+    const float rows[][4] = { {4,9,2,1}, {0,9,2,5}, {0,9,5,5}, {0,INFINITY,7,3} };
+    for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 4; ++j) {
+            ggml_set_f32_1d(logits, (4+i)*4+j, rows[i][j]);
+        }
+    }
+    const auto out = llm_solo_select(ctx.get(), logits, layout);
+    auto * gf = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(gf, out.ids);
+    check(ggml_graph_compute_with_ctx(ctx.get(), gf, 1) == GGML_STATUS_SUCCESS);
+    check(ggml_nelements(out.ids) == 4 && ggml_nelements(out.sums) == 4);
+    check(ggml_get_i32_1d(out.ids, 0) == 0 && ggml_get_i32_1d(out.ids, 1) == 3);
+    const int tied = ggml_get_i32_1d(out.ids, 2);
+    check(tied == 2 || tied == 3);
+    check(ggml_get_f32_1d(out.sums, 0) == 16 && !std::isfinite(ggml_get_f32_1d(out.sums, 3)));
+}
+
 int main() {
+    test_selection();
     for (int d : { INT_MIN, -1, 0, 65536, INT_MAX }) {
         check(!llama_solo_layout::valid(d));
     }

@@ -244,3 +244,9 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
+
+// One-pass SoloSpec. On GPU, return verifier logits and 2*depth draft IDs and sums.
+// Keep both vectors alive until synchronization. Empty IDs indicate full host logits.
+LLAMA_API int32_t llama_decode_solospec_ids(
+        llama_context * ctx, llama_batch_ext * batch, llama_adapter_lora * adapter,
+        int32_t depth, llama_token mask, std::vector<llama_token> & ids, std::vector<float> & sums);

@@ -2469,7 +2469,12 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
-int llama_context::decode(const llama_batch_ext & batch_inp, llama_solo_layout solo) {
+int llama_context::decode(const llama_batch_ext & batch_inp, llama_solo_layout solo, llama_token * solo_ids, float * solo_sums) {
+    const bool select_draft = solo.selection_mask != LLAMA_TOKEN_NULL;
+    if (select_draft && (!solo_ids || !solo_sums || solo.draft_only || !solo.depth ||
+                         solo.selection_mask < 0 || solo.selection_mask >= (int) model.vocab.n_tokens())) {
+        return -1;
+    }
     if (solo.depth) {
         if (!llama_solo_layout::valid(solo.depth) || model.arch != LLM_ARCH_MUSE_GLIMMER ||
             !solo.adapter || solo.adapter->model != &model || !loras->empty() ||
@@ -2807,7 +2812,18 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_solo_layout s
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                const int64_t rows = select_draft ? solo.depth+1 : n_outputs;
+                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, rows*n_vocab*sizeof(float));
+                if (select_draft) {
+                    const auto copy = [&](ggml_tensor * t, void * dst) {
+                        GGML_ASSERT(t && ggml_nelements(t) == 2*solo.depth);
+                        auto backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+                        GGML_ASSERT(backend);
+                        ggml_backend_tensor_get_async(backend, t, dst, 0, ggml_nbytes(t));
+                    };
+                    copy(res->t_solo_ids, solo_ids);
+                    copy(res->t_solo_sums, solo_sums);
+                }
             }
         }
 
@@ -2992,8 +3008,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_solo_layout s
         }
     }
 
-    // wait for the computation to finish (automatically done when obtaining the model output)
-    //synchronize();
+    if (select_draft) {
+        // Only verifier rows have host logits.
+        std::fill(output_ids.begin() + solo.depth + 1, output_ids.begin() + n_outputs, -1);
+        n_outputs = solo.depth+1;
+    }
 
     return 0;
 }
@@ -5653,6 +5672,25 @@ void llama_opt_epoch(
         idata_split,
         callback_train,
         callback_eval);
+}
+
+int32_t llama_decode_solospec_ids(
+        llama_context * ctx, llama_batch_ext * batch, llama_adapter_lora * adapter,
+        int32_t depth, llama_token mask, std::vector<llama_token> & ids, std::vector<float> & sums) {
+    if (!ctx || !batch || !adapter || !llama_solo_layout::valid(depth) || mask == LLAMA_TOKEN_NULL) {
+        return -1;
+    }
+
+    auto * dev = ctx->get_model().dev_output();
+    if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+        ids.clear();
+        sums.clear();
+        return llama_decode_solospec(ctx, batch, adapter, depth, false);
+    }
+
+    ids.resize(2*depth);
+    sums.resize(2*depth);
+    return ctx->decode(*batch, {depth, adapter, false, mask}, ids.data(), sums.data());
 }
 
 int32_t llama_decode_solospec(llama_context * ctx, llama_batch_ext * batch, llama_adapter_lora * adapter, int32_t depth, bool draft_only) {
