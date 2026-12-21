@@ -4,6 +4,8 @@
 #include "common-fastdiv.cuh"
 #include "common-math.cuh"
 #include "norm.cuh"
+#include "mmvq.cuh"
+#include "quantize.cuh"
 #include "convert.cuh"
 #include <cstdint>
 
@@ -1007,7 +1009,7 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
         convert.stride_channel = convert.stride_row*ne01;
         convert.stride_sample  = convert.stride_channel*ne02;
 
-        if (nrows*convert.stride_row*(int64_t) sizeof(block_q8_1) <= (int64_t) ggml_nbytes(scratch) &&
+        if (nrows <= MMVQ_MAX_BATCH_SIZE && nrows*convert.stride_row*(int64_t) sizeof(block_q8_1) <= (int64_t) ggml_nbytes(scratch) &&
                 ggml_is_contiguous(mul_tensor) && ggml_are_same_shape(mul_tensor, rms_norm_src)) {
             bool written = false;
             rms_norm_launch_typed(mul_tensor, [&](auto * dst_d) {
@@ -1037,6 +1039,15 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
                               0, 0, 0, 0,
                               eps, stream);
     });
+
+    // Only the split that evaluated this producer may populate its scratch.
+    if (scratch && ctx.curr_stream_no == 0 && mul_tensor->type == GGML_TYPE_F32 &&
+            ggml_is_matrix(mul_tensor) && ggml_is_contiguous(mul_tensor) &&
+            mul_tensor->ne[1] > MMVQ_MAX_BATCH_SIZE && mul_tensor->ne[1] <= MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS &&
+            mul_tensor->ne[0] % QK_K == 0 && ggml_nbytes(scratch) >= mmq_few_scratch_size(mul_tensor->ne[0])) {
+        ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_FEW, GGML_CUDA_FEW_EMPTY);
+        ctx.convert_written.push_back(scratch);
+    }
 }
 
 void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,

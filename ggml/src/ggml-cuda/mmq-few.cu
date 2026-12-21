@@ -23,7 +23,6 @@ using namespace ggml_cuda_mma;
 // Its warps split K in units of 256 values and copy raw src0 rows into their own cp.async ring, src1 is quantized to the MMA fragment layout.
 // MUL_MAT_ID: one column group per expert and CUDA block, for short rows the warps split the rows instead of K (64 rows per block).
 
-static constexpr int MMQ_FEW_MAX_NCG = 3;  // max. number of column groups
 static constexpr int MMQ_FEW_NROWS   = 16; // src0 rows of one MMA tile
 static constexpr int MMQ_FEW_NWARPS  = 4;
 
@@ -1578,6 +1577,22 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
     } else {
         GGML_ASSERT(ne11 <= MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS);
         GGML_ASSERT(ne12 % ne02 == 0 && ne13 % ne03 == 0);
+
+        // The first Q8_0 reader packs the activation. Subsequent readers on the same stream
+        // use the same D4 layout until the end of this graph split.
+        ggml_tensor * scratch = src0->type == GGML_TYPE_Q8_0 && ctx.curr_stream_no == 0 ?
+            ggml_cuda_convert_scratch(src1) : nullptr;
+        const int state = scratch ? ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_FEW) : GGML_CUDA_FEW_UNUSED;
+        if (state == GGML_CUDA_FEW_EMPTY || state == GGML_CUDA_FEW_Q8_D4) {
+            auto * q = (int4 *) scratch->data;
+            if (state == GGML_CUDA_FEW_EMPTY) {
+                quantize_mmq_few_q8_1_cuda(src1->data, src1->type, q, mmq_few_ds_layout(src0->type), false,
+                    ne10, nb11/nb10, nb12/nb10, nb13/nb10, ne11, ne12, ne13, stream);
+                ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_FEW, GGML_CUDA_FEW_Q8_D4);
+            }
+            launch_mul_mat_q_few_switch_ncg<GGML_TYPE_Q8_0>(src0, src1, dst, q, nullptr, x_scale_d, nullptr, 0, ncg, stream);
+            return;
+        }
 
         src1_q.alloc(int64_t(ne12)*ne13*nunits*ncg*MMQ_FEW_Q8_1_INT4);
         quantize_mmq_few_q8_1_cuda(src1->data, src1->type, src1_q.get(), mmq_few_ds_layout(src0->type), src0->type == GGML_TYPE_NVFP4,
