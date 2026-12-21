@@ -1636,6 +1636,8 @@ void llm_graph_result::reset() {
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
+    t_solo_ids    = nullptr;
+    t_solo_sums   = nullptr;
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_embd_span   = nullptr;
@@ -4820,6 +4822,14 @@ void llm_graph_context::build_logits() const {
     // the models declare t_logits without expanding it, so the LM head is computed only when it is expanded here
     if (res->t_logits != nullptr) {
         ggml_build_forward_expand(gf, res->t_logits);
+        if (ubatch.solo.selection_mask != LLAMA_TOKEN_NULL) {
+            const auto draft = llm_solo_select(ctx0, res->t_logits, ubatch.solo);
+            res->t_solo_ids  = draft.ids;
+            res->t_solo_sums = draft.sums;
+            ggml_set_output(res->t_solo_sums);
+            ggml_set_output(res->t_solo_ids);
+            ggml_build_forward_expand(gf, res->t_solo_ids);
+        }
     }
 }
 

@@ -20,6 +20,7 @@ struct llama_solo_layout {
     llama_adapter_lora * adapter = nullptr;
 
     bool draft_only = false;
+    llama_token selection_mask = LLAMA_TOKEN_NULL;
 
     static bool valid(int32_t d) { return d >= 1 && d <= UINT16_MAX; }
     int32_t rows() const { return draft_only ? depth+1 : 3*depth + 2; }
